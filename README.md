@@ -39,6 +39,23 @@ SPDX-License-Identifier: EUPL-1.2
 - Clip trimming, chapter and metadata preservation.
 - NVIDIA NVENC, Intel QSV, AMD AMF, VAAPI and VideoToolbox detection (offered
   only when the hardware is actually present and working).
+- Optional hardware decode (`-hwaccel`) for supported GPUs/drivers, alongside
+  software and hardware encoding.
+- Device profiles for universal MP4, AV1/Opus streaming, WebM, Smart TV,
+  mobile 1080p, MPEG-TS broadcast, archive and HDR10 cinema targets.
+- Output containers include MP4, MKV, MOV, AVI, WebM and MPEG-TS.
+- Video filters: denoise presets (`hqdn3d`), deband and 3D LUT (`.cube`/`.3dl`).
+- Post-encode quality analysis with SSIM/PSNR/VMAF and adaptive CRF search
+  against a target VMAF score.
+- Interrupted encodes are kept in the queue and can be resumed from the
+  persistent "Riprendi job interrotti" banner.
+- Italian translation catalogue (`assets/i18n/autoffmpeg_it.ts/.qm`) and
+  language selector in the View menu.
+- Audio encoding modes include AAC, MP3, FLAC, Ogg/Vorbis, AC-3 and stream
+  copy. Source codecs such as E-AC-3 and Opus are preserved by stream copy
+  when the container supports them.
+- Structured preflight validation shared by the main window and the wizard,
+  reporting actionable errors before an encode starts.
 - Batch processing: add a whole folder to the queue.
 - **Tools - Muxing tab**: merge video/audio/subtitle files into one MKV
   (mkvmerge or ffmpeg stream copy) with per-track language, forced/default and
@@ -66,13 +83,12 @@ SPDX-License-Identifier: EUPL-1.2
   chapter controls when the system provides libbluray.
 - Static FFmpeg + `dovi_tool` download manager.
 - Light/dark theme, persistent settings and log-to-file.
+- Tooltips across controls and a `Ctrl+E` shortcut to start encoding.
 
-## Quick Start
-
-Requirements:
+## Requirements
 
 - Python 3.10 or newer.
-- PyQt6.
+- PyQt6 (`pip install -e .` installs it, or use `requirements.txt`).
 - FFmpeg, FFprobe and FFplay in `PATH`, or in `applications/`.
 - Optional: `dovi_tool` for Dolby Vision RPU processing.
 - Dolby Vision encoding also requires an x265/FFmpeg build supporting the
@@ -83,13 +99,53 @@ Requirements:
 - Optional: `mkvtoolnix-cli` for preferred MKV muxing with `mkvmerge`.
 - Optional: `libbluray` and `bd_info` for ISO/BDMV playlist sources.
 
+## Installation
+
+Clone the repository and install the package in editable mode. This installs
+the runtime dependency (PyQt6) and registers the `autoffmpeg` and `ffmpegx`
+console scripts:
+
 ```bash
-python3 -m pip install PyQt6
+git clone <repository-url>
+cd autoffmpeggui
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\Activate.ps1
+python3 -m pip install -e .
+autoffmpeg
+```
+
+`ffmpegx` is an alias for the same entry point. Development and test tools
+(pytest, ruff, mypy, pyright, build) can be installed with
+`python3 -m pip install -e ".[dev]"`.
+
+You can still run the application directly from the checkout without
+installing it:
+
+```bash
+python3 -m pip install PyQt6   # or: python3 -m pip install -r requirements.txt
 python3 ffmpegx.py
 ```
 
 If FFmpeg is not installed, start the application and use the **FFmpeg** tab to
 download a static build. The same tab can download `dovi_tool` for Dolby Vision.
+
+### Configuration and data locations
+
+Mutable runtime files live in a per-user data directory resolved by
+`autoffmpeg/config.py` (XDG config on Linux, `%APPDATA%` on Windows,
+Application Support on macOS). Set `AUTOFFMPEG_DATA_DIR` to override it, for
+example for portable or isolated test runs. Legacy files next to the
+application are copied there non-destructively on first start.
+
+- `config.ini` — persistent settings (`QSettings` INI format);
+- `autoffmpeg.log` — rotating application/FFmpeg log;
+- `autoffmpeg_queue.json` — saved queue;
+- `applications/` — downloaded FFmpeg/`dovi_tool` binaries;
+- `profile.txt` — user-editable video profiles.
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module boundaries and
+security rules (argv-only commands, atomic output installation and safe
+cleanup).
 
 On Arch Linux, the relevant packages are:
 
@@ -131,9 +187,22 @@ through **Advanced options**.
 
 ## Documentation
 
-Read the complete user manual here:
+- Complete user manual: **[MANUAL.md](MANUAL.md)**
+- Architecture, module boundaries and planned work:
+  **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**
 
-**[MANUAL.md](MANUAL.md)**
+## Architecture overview
+
+`autoffmpeg/core.py` contains pure command planning (dataclasses, filter/HDR
+builders, job builders, queue serialisation) with no Qt dependency.
+`autoffmpeg/validation.py` implements the preflight checks shared by the main
+window and the wizard, `autoffmpeg/workers.py` executes jobs in Qt threads and
+handles progress/cancellation, `autoffmpeg/ui.py` is the main window, and
+`autoffmpeg/config.py` holds constants, presets, binary discovery and settings.
+Commands are always passed as argv lists, never through a shell; FFmpeg filter
+paths are escaped explicitly. Intermediate streams live in a per-input
+`.autoffmpeg/` work directory and are cleaned up from explicit job cleanup
+lists unless **Keep generated stream files** is enabled.
 
 ## Tests
 
@@ -141,8 +210,14 @@ The command-building logic lives in `autoffmpeg/core.py` and has no Qt
 dependency, so it can be unit tested without a display or an installed FFmpeg:
 
 ```bash
-python3 -m unittest discover -s tests -v
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
 ```
+
+The UI smoke test uses Qt's `offscreen` platform plug-in, so no X server is
+required. Packaging/CI/documentation checks live in `tests/test_packaging.py`.
+GitHub Actions runs the same `unittest discover` command on Python 3.10 and
+3.12 with FFmpeg installed, plus a lint job (`ruff check`) and non-blocking
+mypy/pyright checks (see `.github/workflows/ci.yml`).
 
 The real-media matrix uses `test_multitrack.mkv` and writes a complete JSON and
 Markdown report under `test_reports/`. It creates each output in a temporary
@@ -167,7 +242,9 @@ worker's sequential two-pass path, raw-track MKV muxing and subtitle burn-in.
 ## Project Layout
 
 ```text
-ffmpegx.py              Launcher
+ffmpegx.py              Direct launcher script
+pyproject.toml          Package metadata, console scripts, tool config
+requirements.txt        Runtime dependency list (PyQt6)
 autoffmpeg/             Application package
   config.py             Constants, binaries, download sources, themes
   core.py               Pure command-building logic (testable)
@@ -176,14 +253,29 @@ autoffmpeg/             Application package
   wizard.py             Guided Quick Encode workflow
   workers.py            Worker threads (encode, download, crop, hw detect)
   ui.py                 Main window
-  app.py                Entry point
+  app.py                Entry point (`autoffmpeg` / `ffmpegx` scripts)
 profile.txt             Custom video profiles
+config.example.ini      Example settings file
 MANUAL.md               User manual
-tests/                  Unit tests
+docs/ARCHITECTURE.md    Architecture, security notes and planned work
+tests/                  Unit, UI smoke, media and packaging tests
   run_media_suite.py    Real multitrack encode matrix and report generator
-test_reports/            JSON/Markdown media regression reports
+test_reports/           JSON/Markdown media regression reports
+.github/workflows/ci.yml  Headless CI test and lint workflow
 applications/           Optional local FFmpeg binaries
 ```
+
+## Roadmap
+
+The current release already includes modern encoders (x264, x265, AV1, VP9,
+x266/VVC when `libvvenc` is available), 10-bit HDR workflows, hardware encoder
+probing, structured preflight validation, persistent queues and light/dark
+themes. The following items are planned or under development and are not yet
+available in every build: Opus/E-AC-3 encoding targets (currently preserved by
+stream copy), user-configurable loudnorm targets, atomic output finalisation,
+system-theme following, expanded keyboard/accessibility support and interface
+internationalisation. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for
+details.
 
 The original PureBasic sources are included for reference in `ffmpegx.pb` and
 `ffmpegx_include.pb`.

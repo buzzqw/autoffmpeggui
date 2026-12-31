@@ -88,8 +88,8 @@ class TestMediaSamples(unittest.TestCase):
             options.subs = []
             jobs = build_jobs(options, probe)
             self.assertEqual(len(jobs), 1)
-            result = self._run(jobs[0].cmd)
-            self.assertEqual(result.returncode, 0, result.stderr)
+            codes = self._run_jobs(jobs)
+            self.assertEqual(codes, [0])
             data = self._probe(output)
             types = [s.get("codec_type") for s in data.get("streams", [])]
             self.assertIn("video", types)

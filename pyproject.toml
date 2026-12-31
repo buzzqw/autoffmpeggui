@@ -1,0 +1,102 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "autoffmpegui"
+version = "2.1.4"
+description = "PyQt6 desktop front end for FFmpeg with per-track planning, HDR workflows and queue management"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "EUPL-1.2" }
+authors = [
+    { name = "AutoFFmpegGui contributors" },
+]
+keywords = [
+    "ffmpeg",
+    "pyqt6",
+    "video",
+    "encoding",
+    "hdr",
+    "dolby-vision",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: X11 Applications :: Qt",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: European Union Public Licence 1.2 (EUPL 1.2)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Video :: Conversion",
+]
+dependencies = [
+    "PyQt6>=6.5",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "pyright>=1.1.380",
+    "build>=1.2",
+    "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.scripts]
+autoffmpeg = "autoffmpeg.app:main"
+ffmpegx = "autoffmpeg.app:main"
+
+[project.urls]
+Homepage = "https://github.com/buzzqw/AutoFFmpegGui"
+Repository = "https://github.com/buzzqw/AutoFFmpegGui"
+Funding = "https://ko-fi.com/buzzqw"
+
+[tool.setuptools]
+packages = ["autoffmpeg"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+autoffmpeg = [
+    "*.md",
+    "*.txt",
+    "*.ttf",
+    "assets/*",
+    "assets/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+exclude = ["build", "dist", "test_reports", "*.egg-info"]
+
+[tool.ruff.lint]
+# Conservative baseline that keeps CI stable for the existing code base while
+# still catching syntax errors, undefined names and broken statements.
+select = ["E9", "F63", "F7", "F82"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unused_configs = true
+warn_unreachable = false
+exclude = ["build", "dist", "test_reports"]
+
+[tool.pyright]
+pythonVersion = "3.10"
+typeCheckingMode = "basic"
+reportMissingImports = "none"
+reportMissingTypeStubs = "none"
+exclude = ["build", "dist", "test_reports"]

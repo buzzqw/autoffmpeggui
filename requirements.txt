@@ -1,0 +1,4 @@
+# Runtime requirements for AutoFFmpegGui.
+# Development and test tools are declared in the `dev` extra of pyproject.toml:
+#   python -m pip install -e ".[dev]"
+PyQt6>=6.5

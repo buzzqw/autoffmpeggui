@@ -4,12 +4,15 @@
 # Licensed under the EUPL v1.2 (see LICENSE file in the project root).
 """Configuration, constants and binary discovery for AutoFFmpegGui."""
 
+import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
 import platform
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 from PyQt6.QtCore import QSettings
@@ -18,9 +21,66 @@ APP_VERSION = "2.1.4"
 
 APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IS_WINDOWS = os.name == "nt"
-CONFIG_FILE = os.path.join(APP_DIR, "config.ini")
-BINARY_DIR = os.path.join(APP_DIR, "applications")
-LOG_FILE = os.path.join(APP_DIR, "autoffmpeg.log")
+APP_ASSETS_DIR = os.path.join(APP_DIR, "assets")
+CHECK_ASSET = os.path.join(APP_ASSETS_DIR, "check.svg")
+
+
+def _resolve_data_dir():
+    override = os.environ.get("AUTOFFMPEG_DATA_DIR", "").strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    if IS_WINDOWS:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+        return os.path.join(base, "AutoFFmpegGui")
+    if platform.system() == "Darwin":
+        return os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support",
+            "AutoFFmpegGui")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
+        os.path.expanduser("~"), ".config")
+    return os.path.join(base, "autoffmpeg")
+
+
+DATA_DIR = _resolve_data_dir()
+CONFIG_FILE = os.path.join(DATA_DIR, "config.ini")
+LOG_FILE = os.path.join(DATA_DIR, "autoffmpeg.log")
+QUEUE_FILE = os.path.join(DATA_DIR, "autoffmpeg_queue.json")
+PROFILE_FILE = os.path.join(DATA_DIR, "profile.txt")
+BINARY_DIR = os.path.join(DATA_DIR, "applications")
+
+
+def _migrate_legacy_data():
+    """Copy legacy mutable files from APP_DIR to DATA_DIR, non-destructively."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except OSError:
+        return
+    legacy = (
+        ("config.ini", CONFIG_FILE),
+        ("profile.txt", PROFILE_FILE),
+        ("autoffmpeg.log", LOG_FILE),
+        ("autoffmpeg_queue.json", QUEUE_FILE),
+    )
+    for name, target in legacy:
+        source = os.path.join(APP_DIR, name)
+        try:
+            if (os.path.isfile(source) and not os.path.exists(target) and
+                    os.path.abspath(source) != os.path.abspath(target)):
+                os.makedirs(os.path.dirname(target) or ".", exist_ok=True)
+                shutil.copy2(source, target)
+        except OSError:
+            pass
+
+
+def ensure_data_dir():
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except OSError:
+        pass
+
+
+_migrate_legacy_data()
+
 PAYPAL_URL = ("https://www.paypal.com/cgi-bin/webscr"
               "?cmd=_s-xclick&hosted_button_id=4278562")
 
@@ -30,46 +90,56 @@ EUPL_BANNER = (
 )
 
 # --------------------------------------------------------------------------- #
-# Static binary download sources
+# Static binary download sources (pinned versions, optional SHA256)
 # --------------------------------------------------------------------------- #
+
+FFMPEG_VERSION = "7.1"
+FFMPEG_BTBN_TAG = "autobuild-2025-01-12-12-03"
+FFMPEG_SHA256 = ""
+FFMPEG_FFPLAY_SHA256 = ""
+DOVI_TOOL_VERSION = "2.3.3"
+DOVI_TOOL_SHA256 = ""
 
 
 def static_ffmpeg_source():
     """Return (url, label) for the main static FFmpeg archive, or (None, reason)."""
+    v = FFMPEG_VERSION
     if IS_WINDOWS:
-        return ("https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/"
-                "ffmpeg-master-latest-win64-gpl.zip", "Windows 64-bit ZIP")
+        return (f"https://www.gyan.dev/ffmpeg/builds/packages/"
+                f"ffmpeg-{v}-essentials_build.zip",
+                f"Windows 64-bit ZIP ({v})")
     if platform.system() == "Linux" and platform.machine().lower() in (
             "x86_64", "amd64"):
-        return ("https://johnvansickle.com/ffmpeg/releases/"
-                "ffmpeg-release-amd64-static.tar.xz", "Linux amd64 TAR.XZ")
+        return (f"https://johnvansickle.com/ffmpeg/releases/"
+                f"ffmpeg-{v}-amd64-static.tar.xz",
+                f"Linux amd64 TAR.XZ ({v})")
     return None, "unsupported platform"
 
 
 def static_ffplay_sources():
     """Return list of (url, label) fallback archives containing ffplay."""
+    v = FFMPEG_VERSION
     if IS_WINDOWS:
         return [
-            ("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-             "Windows stable essentials ZIP"),
+            (f"https://www.gyan.dev/ffmpeg/builds/packages/"
+             f"ffmpeg-{v}-full_build.zip",
+             f"Windows stable full ZIP ({v})"),
         ]
     if platform.system() == "Linux" and platform.machine().lower() in (
             "x86_64", "amd64"):
         return [
-            ("https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/"
-             "ffmpeg-master-latest-linux64-gpl.tar.xz",
-             "Linux amd64 GPL TAR.XZ fallback"),
+            (f"https://github.com/BtbN/FFmpeg-Builds/releases/download/"
+             f"{FFMPEG_BTBN_TAG}/ffmpeg-n{v}-latest-linux64-gpl-{v}.tar.xz",
+             f"Linux amd64 GPL TAR.XZ fallback ({v})"),
         ]
     return []
 
 
-DOVI_TOOL_VERSION = "2.3.3"
-
-
 def static_dovi_source():
     """Return (url, label) for the dovi_tool archive, or (None, reason)."""
-    base = "https://github.com/quietvoid/dovi_tool/releases/latest/download/"
     v = DOVI_TOOL_VERSION
+    base = ("https://github.com/quietvoid/dovi_tool/releases/download/"
+            f"{v}/")
     if IS_WINDOWS:
         return (base + f"dovi_tool-{v}-x86_64-pc-windows-msvc.zip",
                 "dovi_tool Windows x64 ZIP")
@@ -86,8 +156,97 @@ def static_dovi_source():
     return None, "unsupported platform"
 
 
+def binary_checksums():
+    """Return optional SHA256 checksums keyed by download URL ('' = unknown)."""
+    checksums = {}
+    main_url, _label = static_ffmpeg_source()
+    if main_url:
+        checksums[main_url] = FFMPEG_SHA256
+    for url, _label in static_ffplay_sources():
+        if url:
+            checksums[url] = FFMPEG_FFPLAY_SHA256
+    v = DOVI_TOOL_VERSION
+    base = ("https://github.com/quietvoid/dovi_tool/releases/download/"
+            f"{v}/")
+    for suffix in (
+            f"dovi_tool-{v}-x86_64-pc-windows-msvc.zip",
+            f"dovi_tool-{v}-universal-macOS.zip",
+            f"dovi_tool-{v}-x86_64-unknown-linux-musl.tar.gz",
+            f"dovi_tool-{v}-aarch64-unknown-linux-musl.tar.gz"):
+        checksums[base + suffix] = DOVI_TOOL_SHA256
+    return checksums
+
+
+BINARY_CHECKSUMS = binary_checksums()
+
+
+def expected_sha256_for_url(url):
+    """Return the expected SHA256 for *url*, or '' when unavailable."""
+    if not url:
+        return ""
+    value = BINARY_CHECKSUMS.get(url, "")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def verify_download(url, path, expected_sha256=None):
+    """Verify *path* against an expected SHA256; True if unknown/empty."""
+    expected = (expected_sha256 or
+                expected_sha256_for_url(url) or "").strip().lower()
+    if not expected:
+        return True
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest().lower() == expected
+    except OSError:
+        return False
+
+
+_settings = None
+_settings_key = None
+
+
 def app_settings():
-    return QSettings(CONFIG_FILE, QSettings.Format.IniFormat)
+    """Return the shared QSettings instance for the data dir config file."""
+    global _settings, _settings_key
+    ensure_data_dir()
+    key = os.path.abspath(CONFIG_FILE)
+    if _settings is None or _settings_key != key:
+        _settings = QSettings(CONFIG_FILE, QSettings.Format.IniFormat)
+        _settings_key = key
+    return _settings
+
+
+def sync_settings():
+    if _settings is not None:
+        try:
+            _settings.sync()
+        except Exception:
+            pass
+
+
+def safe_int(value, default=0):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def safe_bool(value, default=False):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
 
 
 def default_avisynth_plugin_paths():
@@ -99,6 +258,44 @@ def default_avisynth_plugin_paths():
     return [path for path in candidates if os.path.exists(path)]
 
 
+def _x265_param_supported(ffmpeg_bin, extra_params, suffix, content):
+    """Probe whether FFmpeg's libx265 accepts *extra_params*."""
+    temp_path = None
+    try:
+        handle = tempfile.NamedTemporaryFile(
+            suffix=suffix, delete=False)
+        temp_path = handle.name
+        handle.write(content)
+        handle.close()
+        cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y",
+               "-loglevel", "warning",
+               "-f", "lavfi", "-i", "color=black:s=64x64:d=0.04",
+               "-frames:v", "1", "-c:v", "libx265",
+               "-pix_fmt", "yuv420p10le", "-x265-params",
+               f"{extra_params}={temp_path}:dolby-vision-profile=8.1"
+               if extra_params == "dolby-vision-rpu" else
+               f"{extra_params}={temp_path}",
+               "-f", "null", "-"]
+        result = subprocess.run(cmd, capture_output=True, text=True,
+                                errors="replace", timeout=30)
+        output = ((result.stdout or "") + "\n" +
+                  (result.stderr or "")).lower()
+        bad_markers = (
+            "unknown option", "unrecognized option", "unrecognised option",
+            "invalid option", "error parsing option", "unknown encoder",
+            "encoder not found", "not found",
+        )
+        return not any(marker in output for marker in bad_markers)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    finally:
+        if temp_path:
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+
+
 @lru_cache(maxsize=8)
 def dovi_x265_supported(ffmpeg_bin):
     """Check whether FFmpeg's libx265 accepts external Dolby Vision RPUs.
@@ -108,20 +305,15 @@ def dovi_x265_supported(ffmpeg_bin):
     only emits a warning and continues with a plain HDR10 encode, so probing
     the option prevents a false Dolby Vision success.
     """
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".bin") as rpu:
-            cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "warning",
-                   "-f", "lavfi", "-i", "color=black:s=64x64:d=0.04",
-                   "-frames:v", "1", "-c:v", "libx265",
-                   "-pix_fmt", "yuv420p10le", "-x265-params",
-                   f"dolby-vision-rpu={rpu.name}:dolby-vision-profile=8.1",
-                   "-f", "null", "-"]
-            result = subprocess.run(cmd, capture_output=True, text=True,
-                                    errors="replace", timeout=30)
-        output = (result.stdout + "\n" + result.stderr).lower()
-        return "unknown option: dolby-vision-rpu" not in output
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+    return _x265_param_supported(
+        ffmpeg_bin, "dolby-vision-rpu", ".bin", b"")
+
+
+@lru_cache(maxsize=8)
+def x265_hdr10plus_supported(ffmpeg_bin):
+    """Check whether FFmpeg's libx265 accepts ``dhdr10-info`` metadata."""
+    return _x265_param_supported(
+        ffmpeg_bin, "dhdr10-info", ".json", b'{"scenes": []}')
 
 
 # --------------------------------------------------------------------------- #
@@ -397,6 +589,31 @@ ENCODER_OPTION_SPECS.update({
     "wmv": {key: {"type": "text"} for key in ENCODER_OPTION_CATALOG["wmv"]},
 })
 
+# Options which are not FFmpeg AVOptions for libx264/libx265 and must be
+# routed through ``-x264-params`` / ``-x265-params`` instead.
+X264_PRIVATE_KEYS = frozenset({
+    "bframes", "ref", "keyint", "min-keyint", "scenecut", "me", "subme",
+    "aq-mode", "aq-strength", "psy-rd", "deblock", "cabac", "qcomp",
+    "b-adapt", "rc-lookahead", "weightb", "weightp", "direct", "partitions",
+    "trellis", "mb-tree", "mbtree", "b-pyramid", "level", "8x8dct",
+    "mixed-refs", "fast-pskip", "aud", "nal-hrd",
+}) - frozenset({"threads"})
+
+X265_PRIVATE_KEYS = frozenset({
+    "keyint", "min-keyint", "scenecut", "bframes", "ref", "rd", "subme",
+    "aq-mode", "aq-strength", "psy-rd", "psy-rdoq", "sao", "deblock", "ctu",
+    "qcomp", "rdoq-level", "rc-lookahead", "b-adapt", "weightb", "weightp",
+    "rect", "amp", "limit-refs", "limit-modes", "early-skip", "rskip",
+    "b-intra", "tu-intra-depth", "tu-inter-depth", "min-cu-size",
+    "frame-threads", "wpp", "pmode", "pme", "cutree",
+    "strong-intra-smoothing", "constrained-intra", "open-gop",
+}) - frozenset({"threads"})
+
+ENCODER_PRIVATE_PARAM_KEYS = {
+    "x264": X264_PRIVATE_KEYS,
+    "x265": X265_PRIVATE_KEYS,
+}
+
 SOFTWARE_ENCODER_FAMILIES = {
     "x264": ["libx264"],
     "x265": ["libx265"],
@@ -470,13 +687,36 @@ HW_ENCODERS = {
     ("av1", "vaapi"): "av1_vaapi",
 }
 HW_QUALITY_OPT = {"nvenc": "-cq", "qsv": "-global_quality",
-                  "amf": "-qp", "vaapi": "-qp",
+                  "amf": "-qp", "vaapi": "-global_quality",
                   "videotoolbox": "-q:v"}
+
+# Per-accelerator quality argument templates.  ``{q}`` is replaced with the
+# requested quality value.  VAAPI uses ICQ mode, not the invalid -qp flag.
+HW_ARG_TEMPLATES = {
+    "nvenc": ["-preset", "p5", "-rc", "vbr", "-cq", "{q}", "-b:v", "0"],
+    "qsv": ["-preset", "slower", "-global_quality", "{q}",
+            "-look_ahead", "1"],
+    "vaapi": ["-rc_mode", "ICQ", "-global_quality", "{q}"],
+    "amf": ["-rc", "vbr", "-cq", "{q}"],
+    "videotoolbox": ["-q:v", "{q}"],
+}
+
+
+def hw_quality_args(accel, quality):
+    """Return FFmpeg arguments for hardware quality encoding."""
+    template = HW_ARG_TEMPLATES.get(accel)
+    if not template:
+        return []
+    q = str(quality)
+    return [part.replace("{q}", q) for part in template]
+
+
 # QSV/VAAPI require an explicit hardware device and upload filter.
 HW_INIT = {
     "qsv": ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"],
 }
-AUDIO_CODECS = ["AAC", "MP3", "FLAC", "OGG (Vorbis)", "AC-3", "Copy"]
+AUDIO_CODECS = ["AAC", "MP3", "FLAC", "OGG (Vorbis)", "AC-3", "E-AC-3",
+                "Opus", "Copy"]
 AUDIO_BITRATES = ["320", "256", "224", "192", "160", "128", "96", "64", "48"]
 AUDIO_ENCODERS = ["FFmpeg", "LAME", "FAAC", "oggenc"]
 AUDIO_ENCODER_TOOLS = {"LAME": "lame", "FAAC": "faac", "oggenc": "oggenc"}
@@ -500,6 +740,104 @@ HDR_MODES = [
 DEFAULT_MASTER = ("G(13250,34500)B(7500,3000)R(34000,16000)"
                   "WP(15635,16450)L(10000000,1)")
 DEFAULT_CL = "1000,400"
+
+# --------------------------------------------------------------------------- #
+# Guided UI choices (label, value pairs) and device target profiles
+# --------------------------------------------------------------------------- #
+
+CONTAINERS = [
+    ("MP4", "mp4"),
+    ("MKV", "mkv"),
+    ("MOV", "mov"),
+    ("AVI", "avi"),
+    ("WebM", "webm"),
+    ("MPEG-TS", "ts"),
+]
+CONTAINER_VALUES = [value for _label, value in CONTAINERS]
+
+HWACCEL_MODES = [
+    ("None", ""),
+    ("Auto", "auto"),
+    ("CUDA (NVIDIA)", "cuda"),
+    ("Intel QSV", "qsv"),
+    ("VAAPI", "vaapi"),
+    ("D3D11VA", "d3d11va"),
+    ("DXVA2", "dxva2"),
+    ("Apple VideoToolbox", "videotoolbox"),
+    ("Vulkan", "vulkan"),
+]
+
+DENOISE_PRESETS = [
+    ("Off", "off"),
+    ("Light", "light"),
+    ("Medium", "medium"),
+    ("Strong", "strong"),
+]
+DENOISE_LABELS = {value: label for label, value in DENOISE_PRESETS}
+
+QUALITY_METRICS = [
+    ("None", ""),
+    ("SSIM", "ssim"),
+    ("PSNR", "psnr"),
+    ("VMAF", "vmaf"),
+]
+
+DEVICE_PROFILES = {
+    "Compatibilità universale (H.264/AAC MP4)": {
+        "family": "x264", "xpreset": "medium", "quality": 22,
+        "container": "mp4", "audio_codec": "AAC", "audio_bitrate": 192,
+        "mode": "Quality (CRF)",
+    },
+    "Streaming web (AV1/Opus MKV)": {
+        "family": "av1", "xpreset": "8", "quality": 30,
+        "container": "mkv", "audio_codec": "Opus", "audio_bitrate": 128,
+        "mode": "Quality (CRF)",
+    },
+    "WebM (VP9/Opus)": {
+        "family": "vp9", "quality": 31, "container": "webm",
+        "audio_codec": "Opus", "audio_bitrate": 128,
+        "mode": "Quality (CRF)",
+    },
+    "Smart TV / media server (H.265/AAC MKV)": {
+        "family": "x265", "xpreset": "medium", "quality": 24,
+        "container": "mkv", "audio_codec": "AAC", "audio_bitrate": 192,
+        "mode": "Quality (CRF)",
+    },
+    "Mobile / social 1080p (H.264/AAC MP4)": {
+        "family": "x264", "xpreset": "medium", "quality": 23,
+        "container": "mp4", "audio_codec": "AAC", "audio_bitrate": 128,
+        "width": 1920, "height": 1080, "mode": "Quality (CRF)",
+    },
+    "Broadcast / MPEG-TS (H.264/AAC)": {
+        "family": "x264", "xpreset": "medium", "quality": 21,
+        "container": "ts", "audio_codec": "AAC", "audio_bitrate": 192,
+        "mode": "Quality (CRF)",
+    },
+    "Archivio senza perdita (FFV1/FLAC MKV)": {
+        "family": "ffv1", "quality": 0, "container": "mkv",
+        "audio_codec": "FLAC", "audio_bitrate": 0,
+        "mode": "Quality (CRF)",
+    },
+    "Archivio (H.265 10-bit CRF MKV)": {
+        "family": "x265", "xpreset": "slow", "quality": 18,
+        "container": "mkv", "audio_codec": "FLAC", "audio_bitrate": 0,
+        "mode": "Quality (CRF)",
+    },
+    "Cinema HDR10 (HEVC 10-bit MKV)": {
+        "family": "x265", "xpreset": "slow", "quality": 22,
+        "container": "mkv", "audio_codec": "E-AC-3", "audio_bitrate": 640,
+        "hdr_mode": "Auto (match source)", "mode": "Quality (CRF)",
+    },
+}
+"""Ordered target/device profiles for the guided UI.
+
+Each profile maps a user-facing target name to a dictionary of preset values.
+Required keys are ``family``, ``quality``, ``container``, ``audio_codec`` and
+``audio_bitrate`` (``xpreset`` is present for x264/x265/av1 profiles).
+Optional keys may include ``mode``, ``width``, ``height``, ``hdr_mode``,
+``hwaccel``, ``denoise`` and ``deband``; the UI must apply only the keys
+actually present so unspecified options keep their current/default values.
+"""
 
 LANG_NAMES = {
     "eng": "English", "ita": "Italian", "fra": "French", "fre": "French",
@@ -531,7 +869,7 @@ THEMES = {
         "border": "#45475a", "hover": "#585b70", "pressed": "#313244",
         "disabled": "#292c3c", "accent": "#89b4fa", "accent_hover": "#a6adc8",
         "accent_fg": "#11111b", "danger": "#f38ba8", "danger_hover": "#eba0ac",
-        "text": "#cdd6f4", "muted": "#a6adc8", "dim": "#6c7086",
+        "text": "#cdd6f4", "muted": "#a6adc8", "dim": "#9399b2",
         "success": "#a6e3a1", "slider_track": "#313244",
     },
     "light": {
@@ -539,27 +877,62 @@ THEMES = {
         "border": "#c9d2e0", "hover": "#e3e9f2", "pressed": "#d5deea",
         "disabled": "#e6eaf0", "accent": "#2563eb", "accent_hover": "#1d4ed8",
         "accent_fg": "#ffffff", "danger": "#dc2626", "danger_hover": "#b91c1c",
-        "text": "#1f2430", "muted": "#4b5563", "dim": "#8a94a6",
+        "text": "#1f2430", "muted": "#4b5563", "dim": "#5b6472",
         "success": "#16a34a", "slider_track": "#d5deea",
     },
 }
 
 
+def detect_system_theme():
+    """Detect the OS/Qt colour scheme, returning 'dark' or 'light'."""
+    try:
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtGui import QGuiApplication
+        app = QGuiApplication.instance()
+        if app is None:
+            return "dark"
+        hints = app.styleHints() if hasattr(app, "styleHints") else None
+        if hints is not None and hasattr(hints, "colorScheme"):
+            try:
+                scheme = hints.colorScheme()
+                if hasattr(Qt, "ColorScheme"):
+                    if scheme == Qt.ColorScheme.Dark:
+                        return "dark"
+                    if scheme == Qt.ColorScheme.Light:
+                        return "light"
+            except Exception:
+                pass
+        color = app.palette().window().color()
+        luminance = (0.2126 * color.redF() + 0.7152 * color.greenF() +
+                     0.0722 * color.blueF())
+        return "dark" if luminance < 0.5 else "light"
+    except Exception:
+        return "dark"
+
+
 def make_style(p):
+    check_icon = CHECK_ASSET.replace("\\", "/")
+    focus_border = f"2px solid {p['accent']}"
     return f"""
-* {{ outline: none; }}
-QMainWindow, QWidget {{ background-color: {p['bg']}; color: {p['text']}; font-size: 13px; }}
-QGroupBox {{ border: 1px solid {p['border']}; border-radius: 8px; margin-top: 0.9em;
-            padding-top: 0.3em; background: {p['panel']}; font-weight: 600; }}
+QMainWindow, QWidget {{ background-color: {p['bg']}; color: {p['text']}; font-size: 9pt; }}
+QGroupBox {{ border: 1px solid {p['border']}; border-radius: 8px; margin-top: 0.65em;
+            padding-top: 0.15em; background: {p['panel']}; font-weight: 600; }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; color: {p['accent']}; }}
-QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QListWidget {{
+QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QListWidget, QTableWidget {{
     background: {p['field']}; border: 1px solid {p['border']}; border-radius: 6px;
     padding: 2px 5px; color: {p['text']}; selection-background-color: {p['accent']};
     selection-color: {p['accent_fg']}; }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border: 1px solid {p['accent']}; }}
-QLineEdit:disabled, QComboBox:disabled {{ color: {p['dim']}; background: {p['disabled']}; }}
+QPlainTextEdit[readonly] {{ background: {p['panel']}; color: {p['muted']}; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QListWidget:focus,
+QTableWidget:focus, QPlainTextEdit:focus, QPushButton:focus {{
+    border: {focus_border}; }}
+QCheckBox:focus, QSlider:focus {{ border: {focus_border}; border-radius: 4px;
+                                  padding: 1px; }}
+QTabBar::tab:focus {{ border: {focus_border}; }}
+QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled,
+QPlainTextEdit:disabled {{ color: {p['dim']}; background: {p['disabled']}; }}
 QPushButton {{ background: {p['field']}; border: 1px solid {p['border']}; border-radius: 6px;
-              padding: 3px 10px; color: {p['text']}; }}
+              padding: 2px 8px; color: {p['text']}; }}
 QPushButton:hover {{ background: {p['hover']}; }}
 QPushButton:pressed {{ background: {p['pressed']}; }}
 QPushButton:disabled {{ background: {p['disabled']}; color: {p['dim']}; border-color: {p['border']}; }}
@@ -570,7 +943,7 @@ QPushButton#danger:hover {{ background: {p['danger_hover']}; }}
 QTabWidget::pane {{ border: 1px solid {p['border']}; border-radius: 6px; background: {p['panel']}; }}
 QTabBar::tab {{ background: {p['field']}; color: {p['muted']}; padding: 4px 12px;
                border-top-left-radius: 6px; border-top-right-radius: 6px;
-               margin-right: 2px; }}
+               margin-right: 2px; border: 2px solid transparent; }}
 QTabBar::tab:selected {{ background: {p['accent']}; color: {p['accent_fg']}; font-weight: 600; }}
 QSlider::groove:horizontal {{ height: 6px; background: {p['slider_track']}; border-radius: 3px; }}
 QSlider::handle:horizontal {{ width: 14px; margin: -5px 0; border-radius: 7px;
@@ -578,7 +951,26 @@ QSlider::handle:horizontal {{ width: 14px; margin: -5px 0; border-radius: 7px;
 QCheckBox {{ spacing: 6px; }}
 QCheckBox::indicator {{ width: 15px; height: 15px; border-radius: 4px;
                        border: 1px solid {p['border']}; background: {p['field']}; }}
-QCheckBox::indicator:checked {{ background: {p['accent']}; border-color: {p['accent']}; }}
+QCheckBox::indicator:checked {{ background: {p['accent']}; border-color: {p['accent']};
+                               image: url("{check_icon}"); }}
+QCheckBox::indicator:disabled {{ background: {p['disabled']}; }}
+QTableWidget {{ gridline-color: {p['border']}; alternate-background-color: {p['panel']}; }}
+QHeaderView::section {{ background: {p['panel']}; color: {p['muted']};
+                        border: 1px solid {p['border']}; padding: 3px 6px;
+                        font-weight: 600; }}
+QTableCornerButton::section {{ background: {p['panel']}; border: 1px solid {p['border']}; }}
+QScrollBar:vertical, QScrollBar:horizontal {{ background: {p['panel']}; border: none;
+    margin: 0; }}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
+    background: {p['border']}; border-radius: 4px; min-height: 24px; min-width: 24px; }}
+QScrollBar::handle:hover {{ background: {p['accent']}; }}
+QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+QMenuBar {{ background: {p['panel']}; color: {p['text']}; }}
+QMenuBar::item:selected {{ background: {p['hover']}; }}
+QMenu {{ background: {p['field']}; color: {p['text']}; border: 1px solid {p['border']}; }}
+QMenu::item:selected {{ background: {p['accent']}; color: {p['accent_fg']}; }}
+QDialog, QMessageBox, QWizard {{ background: {p['bg']}; color: {p['text']}; }}
+QMessageBox QLabel, QDialog QLabel {{ color: {p['text']}; }}
 QProgressBar {{ border: 1px solid {p['border']}; border-radius: 6px; background: {p['field']};
                text-align: center; color: {p['text']}; }}
 QProgressBar::chunk {{ background: {p['success']}; border-radius: 5px; }}
@@ -587,6 +979,15 @@ QStatusBar::item {{ border: none; }}
 QComboBox QAbstractItemView {{ background: {p['field']}; color: {p['text']};
                               selection-background-color: {p['accent']}; }}
 QToolTip {{ background: {p['field']}; color: {p['text']}; border: 1px solid {p['border']}; }}
+QListWidget#navSidebar {{ background: {p['panel']}; border: 1px solid {p['border']};
+    border-radius: 8px; padding: 4px; outline: 0; }}
+QListWidget#navSidebar::item {{ color: {p['text']}; background: transparent;
+    padding: 6px 7px; margin: 1px 0; border-radius: 6px; }}
+QListWidget#navSidebar::item:hover {{ background: {p['hover']}; }}
+QListWidget#navSidebar::item:selected {{ background: {p['accent']};
+    color: {p['accent_fg']}; font-weight: 600; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
 """
 
 
@@ -636,6 +1037,9 @@ class Binaries:
                 and self.has("ffplay"))
 
 
+_ENCODER_LINE_RE = re.compile(r"^\s*[VAS][A-Z.]{5}\s+(\S+)", re.MULTILINE)
+
+
 def probe_encoder(ffmpeg_bin, encoder, accel):
     """Return True if *encoder* actually works on this machine.
 
@@ -643,7 +1047,9 @@ def probe_encoder(ffmpeg_bin, encoder, accel):
     compiled in; the underlying device (GPU / DRM node) must also be present.
     A short real encode validates that the hardware is truly usable.
     """
-    cmd = [ffmpeg_bin, "-hide_banner", "-y"]
+    if accel == "vaapi" and not vaapi_device_available():
+        return False
+    cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-y"]
     if accel == "qsv":
         cmd += ["-init_hw_device", "qsv=hw", "-filter_hw_device", "hw"]
     elif accel == "vaapi":
@@ -656,10 +1062,28 @@ def probe_encoder(ffmpeg_bin, encoder, accel):
     cmd += ["-c:v", encoder, "-b:v", "200k", "-f", "null", "-"]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True,
-                           errors="replace", timeout=20)
+                           errors="replace", timeout=8)
         return p.returncode == 0
     except Exception:
         return False
+
+
+def _compiled_encoders(ffmpeg_bin):
+    try:
+        p = subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-nostdin", "-encoders"],
+            capture_output=True, text=True, errors="replace", timeout=8)
+    except Exception:
+        return set()
+    return set(_ENCODER_LINE_RE.findall(p.stdout or ""))
+
+
+def _accel_applicable(accel):
+    if accel == "videotoolbox" and platform.system() != "Darwin":
+        return False
+    if accel == "vaapi" and not vaapi_device_available():
+        return False
+    return True
 
 
 def detect_hw_encoders(ffmpeg_bin):
@@ -669,52 +1093,48 @@ def detect_hw_encoders(ffmpeg_bin):
     enough, and different codecs on the same device are not all guaranteed to
     work (for example AMD Vega supports H.264/HEVC VAAPI but not AV1).
     """
-    compiled = set()
-    try:
-        p = subprocess.run([ffmpeg_bin, "-hide_banner", "-encoders"],
-                           capture_output=True, text=True, errors="replace",
-                           timeout=15)
-        for line in p.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and len(parts[0]) == 6 and \
-                    parts[0][0] in "VAS":
-                compiled.add(parts[1])
-    except Exception:
+    compiled = _compiled_encoders(ffmpeg_bin)
+    if not compiled:
+        return set()
+
+    probes = []
+    for accel in ("nvenc", "qsv", "amf", "vaapi", "videotoolbox"):
+        if not _accel_applicable(accel):
+            continue
+        for family in ("x264", "x265", "vp9", "av1"):
+            encoder = HW_ENCODERS.get((family, accel))
+            if encoder and encoder in compiled:
+                probes.append((encoder, accel))
+    if not probes:
         return set()
 
     result = set()
-    for accel in ("nvenc", "qsv", "amf", "vaapi", "videotoolbox"):
-        candidates = [HW_ENCODERS[(f, accel)]
-                      for f in ("x264", "x265", "vp9", "av1")
-                      if (f, accel) in HW_ENCODERS]
-        for encoder in candidates:
-            if encoder in compiled and probe_encoder(ffmpeg_bin, encoder, accel):
-                result.add(encoder)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(probe_encoder, ffmpeg_bin, encoder, accel):
+                   encoder for encoder, accel in probes}
+        for future, encoder in futures.items():
+            try:
+                if future.result():
+                    result.add(encoder)
+            except Exception:
+                pass
     return result
 
 
 def detect_software_encoders(ffmpeg_bin):
     """Return compiled software encoders relevant to the profile editor."""
-    wanted = {"libx264", "libx265", "libvvenc", "libx266", "libsvtav1",
-              "libaom-av1", "librav1e", "libmp3lame", "libvorbis", "aac",
-              "flac", "ac3"}
-    result = set()
-    try:
-        p = subprocess.run([ffmpeg_bin, "-hide_banner", "-encoders"],
-                           capture_output=True, text=True, errors="replace",
-                           timeout=15)
-        for line in p.stdout.splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and len(parts[0]) == 6 and parts[0][0] == "V":
-                if parts[1] in wanted:
-                    result.add(parts[1])
-    except Exception:
-        pass
-    return result
+    wanted = {
+        "libx264", "libx265", "libvvenc", "libx266", "libsvtav1",
+        "libaom-av1", "librav1e", "libvpx-vp9", "libmp3lame", "libvorbis",
+        "libopus", "opus", "aac", "flac", "ac3", "eac3", "libx265",
+        "libx264", "text",
+    }
+    return {name for name in _compiled_encoders(ffmpeg_bin)
+            if name in wanted}
 
 
 def detect_vaapi_device():
-    """Return the first usable VAAPI render node, or the default path."""
+    """Return the first existing VAAPI render node, else the default path."""
     candidates = []
     try:
         for entry in sorted(os.listdir("/dev/dri")):
@@ -726,6 +1146,11 @@ def detect_vaapi_device():
         if os.path.exists(dev):
             return dev
     return "/dev/dri/renderD128"
+
+
+def vaapi_device_available():
+    """Return True when a usable VAAPI render node exists."""
+    return os.path.exists(detect_vaapi_device())
 
 
 def make_executable(path):

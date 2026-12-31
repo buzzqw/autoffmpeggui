@@ -10,8 +10,10 @@ list of arguments (never through a shell) to avoid shell injection.
 """
 
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import uuid
 from dataclasses import dataclass, field, replace
@@ -57,19 +59,54 @@ AUDIO_RAW_FORMATS = {
     "FLAC": ("flac", ".flac"),
     "OGG (Vorbis)": ("ogg", ".ogg"),
     "AC-3": ("ac3", ".ac3"),
+    "Opus": ("opus", ".opus"),
+    "OGG (Opus)": ("opus", ".opus"),
+    "E-AC-3": ("eac3", ".eac3"),
+    "DTS": ("dts", ".dts"),
+    "MP2": ("mp2", ".mp2"),
 }
 SOURCE_AUDIO_FORMATS = {
     "aac": ("adts", ".aac"),
     "ac3": ("ac3", ".ac3"),
     "eac3": ("eac3", ".eac3"),
+    "mp2": ("mp2", ".mp2"),
     "mp3": ("mp3", ".mp3"),
     "flac": ("flac", ".flac"),
     "opus": ("opus", ".opus"),
     "vorbis": ("ogg", ".ogg"),
     "dts": ("dts", ".dts"),
     "truehd": ("truehd", ".thd"),
+    "alac": ("ipod", ".m4a"),
     "pcm_s16le": ("s16le", ".pcm"),
     "pcm_s24le": ("s24le", ".pcm"),
+    "pcm_s32le": ("s32le", ".pcm"),
+    "pcm_s16be": ("s16be", ".pcm"),
+    "pcm_s24be": ("s24be", ".pcm"),
+    "pcm_u8": ("u8", ".pcm"),
+    "pcm_f32le": ("f32le", ".pcm"),
+}
+GENERATED_DIR_MARKER = ".autoffmpeg-owned"
+
+SUPPORTED_CONTAINERS = {"mp4", "mkv", "mov", "avi", "webm", "ts", "mka", "m4v"}
+CONTAINER_SUFFIXES = SUPPORTED_CONTAINERS
+
+VALID_HWACCEL_MODES = {
+    "", "auto", "cuda", "qsv", "vaapi", "d3d11va", "dxva2",
+    "videotoolbox", "vulkan",
+}
+
+DENOISE_FILTERS = {
+    "off": "",
+    "light": "hqdn3d=1.5:1.5:6:6",
+    "medium": "hqdn3d=3:3:9:9",
+    "strong": "hqdn3d=6:6:12:12",
+}
+DEBAND_FILTER = "deband=1thr=0.02:2thr=0.02:3thr=0.02:range=16"
+
+QUALITY_METRIC_FILTERS = {
+    "ssim": "ssim",
+    "psnr": "psnr",
+    "vmaf": "libvmaf",
 }
 # text subtitle codec -> (ffmpeg format, suffix, encoder)
 TEXT_SUB_FORMATS = {
@@ -96,6 +133,8 @@ class Measure:
     """A loudness measurement to run before a job and its placeholder tokens."""
     cmd: List[str]
     tokens: dict  # token -> loudnorm key ('I', 'TP', 'LRA', 'TH', 'OFF')
+    # Optional single-pass fallback command (kept for future workers).
+    fallback_cmd: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -109,6 +148,9 @@ class EncodeJob:
     # Optional argv-only pipeline for external tools.  Each item is an argv
     # list; workers connect stdout to stdin without invoking a shell.
     pipeline: List[List[str]] = field(default_factory=list)
+    stop_on_failure: bool = True
+    final_output: str = ""
+    temp_output: str = ""
 
 
 @dataclass
@@ -123,6 +165,19 @@ class ProbeInfo:
     dv_profile: Optional[int] = None
     audio_tracks: List[dict] = field(default_factory=list)
     subtitle_tracks: List[dict] = field(default_factory=list)
+    master_display: str = ""
+    max_cll: str = ""
+    max_fall: str = ""
+    hdr10plus: bool = False
+    pix_fmt: str = ""
+    color_range: str = ""
+    chroma_location: str = ""
+    color_primaries: str = ""
+    color_trc: str = ""
+    colorspace: str = ""
+    rotation: int = 0
+    field_order: str = ""
+    attachments: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -193,8 +248,65 @@ def generated_files_dir(options: "EncodeOptions", create: bool = False) -> str:
     stem = pathname.stem or "source"
     directory = os.path.join(base_dir, f"{stem}.autoffmpeg")
     if create:
+        existed = os.path.isdir(directory)
         os.makedirs(directory, exist_ok=True)
+        if not existed:
+            try:
+                Path(os.path.join(directory, GENERATED_DIR_MARKER)).write_text(
+                    "AutoFFmpegGui generated files\n", encoding="utf-8")
+            except OSError:
+                pass
     return directory
+
+
+def safe_cleanup_paths(paths) -> None:
+    """Remove known generated files and only empty owned directories.
+
+    Never recursively delete a directory: it may be shared or contain files
+    the user put there.  A directory is only removed when it carries our
+    ownership marker and has no remaining entries besides that marker.
+    """
+    for raw in paths or []:
+        path = str(raw or "")
+        if not path:
+            continue
+        try:
+            if os.path.isdir(path):
+                marker = os.path.join(path, GENERATED_DIR_MARKER)
+                if not os.path.isfile(marker):
+                    continue
+                entries = [e for e in os.listdir(path)
+                           if e != GENERATED_DIR_MARKER]
+                if entries:
+                    continue
+                os.remove(marker)
+                os.rmdir(path)
+            elif os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def cleanup_paths(paths, root: Optional[str] = None,
+                  owned_files=None) -> None:
+    """Safe cleanup helper for generated files and owned empty directories.
+
+    ``owned_files`` are relative file names under ``root``; only regular
+    files strictly inside ``root`` are removed.  Directories are never
+    removed recursively.
+    """
+    targets = list(paths or [])
+    if root and owned_files:
+        root_abs = os.path.abspath(str(root))
+        for name in owned_files or []:
+            candidate = os.path.abspath(os.path.join(root_abs, str(name)))
+            if os.path.commonpath([root_abs, candidate]) != root_abs:
+                continue
+            if os.path.isfile(candidate) or os.path.islink(candidate):
+                targets.append(candidate)
+    if root:
+        targets.append(str(root))
+    safe_cleanup_paths(targets)
 
 
 def source_exists(options: "EncodeOptions") -> bool:
@@ -203,26 +315,105 @@ def source_exists(options: "EncodeOptions") -> bool:
     return bool(options.inputfile and os.path.exists(options.inputfile))
 
 
+def _hwaccel_args_for_mode(mode: str) -> List[str]:
+    mode = str(mode or "").strip().lower()
+    if not mode or mode not in VALID_HWACCEL_MODES:
+        return []
+    if mode == "vaapi":
+        return ["-hwaccel", "vaapi", "-hwaccel_device",
+                detect_vaapi_device()]
+    return ["-hwaccel", mode]
+
+
+def hwaccel_input_args(options: "EncodeOptions") -> List[str]:
+    """Return FFmpeg hardware-decode options for the source video input."""
+    mode = str(getattr(options, "hwaccel", "") or "").strip().lower()
+    if not mode:
+        return []
+    if getattr(options, "mode", "") in ("Remux (copy all)", "Audio only"):
+        return []
+    return _hwaccel_args_for_mode(mode)
+
+
 def _parse_rate(value) -> float:
     try:
         if isinstance(value, str) and "/" in value:
             num, den = value.split("/", 1)
-            return float(num) / float(den) if float(den) else 0.0
-        return float(value or 0)
-    except (TypeError, ValueError, ZeroDivisionError):
+            num_f, den_f = float(num.strip()), float(den.strip())
+            if den_f == 0 or not math.isfinite(num_f / den_f):
+                return 0.0
+            return num_f / den_f
+        result = float(value or 0)
+        return result if math.isfinite(result) else 0.0
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return 0.0
+
+
+def _parse_clock(value) -> float:
+    """Parse seconds or HH:MM:SS(.ms) timestamps into seconds."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        try:
+            val = float(value)
+            return val if math.isfinite(val) else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    text = str(value).strip()
+    if not text:
+        return 0.0
+    try:
+        val = float(text)
+        return val if math.isfinite(val) else 0.0
+    except ValueError:
+        pass
+    if ":" not in text:
+        return 0.0
+    parts = text.split(":")
+    try:
+        total = 0.0
+        for part in parts:
+            total = total * 60.0 + float(part)
+        return total if math.isfinite(total) else 0.0
+    except (TypeError, ValueError):
         return 0.0
 
 
 def probe_duration(data: dict) -> float:
     """Return a useful duration even when ffprobe reports ``N/A``."""
+    if not isinstance(data, dict):
+        return 0.0
     fmt = data.get("format", {}) or {}
+    candidates = []
     try:
         duration = float(fmt.get("duration", 0) or 0)
+        if math.isfinite(duration) and duration > 0:
+            return duration
     except (TypeError, ValueError):
-        duration = 0.0
-    if duration > 0:
-        return duration
-    for stream in data.get("streams", []):
+        pass
+    fmt_tags = fmt.get("tags", {}) or {}
+    for key in ("DURATION", "duration", "DURATION-eng"):
+        if key in fmt_tags:
+            val = _parse_clock(fmt_tags.get(key))
+            if val > 0:
+                candidates.append(val)
+    for stream in data.get("streams", []) or []:
+        if not isinstance(stream, dict):
+            continue
+        try:
+            duration = float(stream.get("duration", 0) or 0)
+            if math.isfinite(duration) and duration > 0:
+                candidates.append(duration)
+        except (TypeError, ValueError):
+            pass
+        try:
+            ts = float(stream.get("duration_ts", 0) or 0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        if ts > 0:
+            tb = _parse_rate(stream.get("time_base"))
+            if tb > 0:
+                candidates.append(ts * tb)
         try:
             frames = float(stream.get("nb_frames", 0) or 0)
         except (TypeError, ValueError):
@@ -230,8 +421,48 @@ def probe_duration(data: dict) -> float:
         rate = _parse_rate(stream.get("avg_frame_rate") or
                            stream.get("r_frame_rate"))
         if frames > 0 and rate > 0:
-            return frames / rate
-    return 0.0
+            candidates.append(frames / rate)
+        stags = stream.get("tags", {}) or {}
+        for key in ("DURATION", "duration", "DURATION-eng"):
+            if key in stags:
+                val = _parse_clock(stags.get(key))
+                if val > 0:
+                    candidates.append(val)
+    return max(candidates) if candidates else 0.0
+
+
+def _trim_seconds_start(options: "EncodeOptions") -> float:
+    return max(0.0, _parse_clock(getattr(options, "trim_start", "")))
+
+
+def _trim_seconds_end(options: "EncodeOptions") -> float:
+    return max(0.0, _parse_clock(getattr(options, "trim_end", "")))
+
+
+def trim_input_args(options: "EncodeOptions") -> List[str]:
+    """Return input-side ``-ss``/``-to`` options for the source stream."""
+    args = []
+    if getattr(options, "trim_start", ""):
+        args += ["-ss", str(options.trim_start)]
+    if getattr(options, "trim_end", ""):
+        args += ["-to", str(options.trim_end)]
+    return args
+
+
+def effective_duration(probe: ProbeInfo, options: "EncodeOptions") -> float:
+    """Return the source duration after input-side trim_start/trim_end."""
+    duration = float(getattr(probe, "duration", 0.0) or 0.0)
+    start = _trim_seconds_start(options)
+    end = _trim_seconds_end(options)
+    if duration <= 0:
+        if start or end:
+            return max(0.0, (end if end > 0 else 0.0) - start)
+        return 0.0
+    if end > 0:
+        stop = min(duration, end)
+    else:
+        stop = duration
+    return max(0.0, stop - start)
 
 
 @dataclass
@@ -263,6 +494,9 @@ class EncodeOptions:
     vframes: str = ""
     normalize: bool = False
     gain: int = 0
+    loudnorm_i: float = -16.0
+    loudnorm_tp: float = -1.5
+    loudnorm_lra: float = 11.0
     audio: List[AudioSelection] = field(default_factory=list)
     subs: List[SubtitleSelection] = field(default_factory=list)
     trim_start: str = ""
@@ -283,6 +517,12 @@ class EncodeOptions:
     external_video_binary: str = ""
     audio_tools: Dict[str, str] = field(default_factory=dict)
     bluray: BlurayOptions = field(default_factory=BlurayOptions)
+    hwaccel: str = ""
+    denoise: str = "off"
+    deband: bool = False
+    lut_path: str = ""
+    quality_metric: str = ""
+    adaptive_crf_target: float = 95.0
 
 
 # --------------------------------------------------------------------------- #
@@ -357,16 +597,54 @@ def hdr_active(options: EncodeOptions, probe: ProbeInfo) -> bool:
     return False
 
 
+HDR_CAPABLE_FAMILIES = ("x265", "av1", "vp9")
+HW_HDR_ACCELS = ("nvenc", "qsv", "vaapi")
+
+
+def family_supports_hdr(family: str) -> bool:
+    return family in HDR_CAPABLE_FAMILIES
+
+
+def hw_supports_hdr(family: str, hw: Optional[str]) -> bool:
+    """Return whether a hardware encoder can carry a 10-bit HDR stream."""
+    if not hw or hw not in HW_HDR_ACCELS:
+        return False
+    return family in ("x265", "av1")
+
+
 def effective_hw(options: EncodeOptions, probe: ProbeInfo) -> Optional[str]:
-    if hdr_active(options, probe):
+    hw = options.hw
+    if not hw:
         return None
-    return options.hw
+    if not hdr_active(options, probe):
+        return hw
+    if options.hdr_mode in ("HDR10+ (dynamic metadata)",
+                            "Dolby Vision (source RPU)"):
+        return None
+    family = effective_family(options, probe)
+    if not hw_supports_hdr(family, hw):
+        return None
+    enc = HW_ENCODERS.get((family, hw))
+    if not enc or enc not in (options.available_encoders or set()):
+        return None
+    return hw
 
 
 def effective_family(options: EncodeOptions, probe: ProbeInfo) -> str:
-    if hdr_active(options, probe):
+    family = options.preset.get("family", "x264")
+    if family == "copy":
+        return family
+    if hdr_active(options, probe) and not family_supports_hdr(family):
         return "x265"
-    return options.preset.get("family", "x264")
+    return family
+
+
+def default_quality_for_family(family: str) -> int:
+    """Return a sensible default CRF/quality value for an encoder family."""
+    return {
+        "x264": 23, "x265": 28, "x266": 28, "av1": 30, "vp9": 31,
+        "mpeg4": 5, "xvid": 5, "mpeg2": 5, "wmv": 5,
+    }.get(family, 23)
 
 
 def family_supports_quality(family):
@@ -377,6 +655,46 @@ def family_supports_quality(family):
 def family_supports_bitrate(family):
     return family in ("x264", "x265", "x266", "vp9", "av1", "mpeg4", "xvid",
                       "mpeg2", "wmv")
+
+
+def family_supports_two_pass(family: str, encoder: str = "") -> bool:
+    if family in ("x264", "x265", "vp9"):
+        return True
+    if family == "av1":
+        enc = (encoder or "").lower()
+        # Only libaom-av1 has a real FFmpeg two-pass mode; SVT-AV1 and rav1e
+        # do not, so they are degraded to a single pass.
+        return "libaom" in enc
+    return False
+
+
+def _parse_rawargs(value) -> List[str]:
+    if isinstance(value, str):
+        try:
+            return shlex.split(value, posix=os.name != "nt")
+        except ValueError:
+            return []
+    if isinstance(value, (list, tuple)):
+        return [str(item) for item in value]
+    return []
+
+
+def _rawargs_encoder(preset: Optional[dict]) -> str:
+    preset = preset or {}
+    args = _parse_rawargs(preset.get("rawargs"))
+    for i, item in enumerate(args):
+        if item in ("-c:v", "-vcodec") and i + 1 < len(args):
+            return args[i + 1]
+        if item.startswith("-c:v=") or item.startswith("-vcodec="):
+            return item.split("=", 1)[1]
+    return ""
+
+
+def two_pass_supported(options: EncodeOptions, family: Optional[str] = None) -> bool:
+    family = family or options.preset.get("family", "x264")
+    encoder = (options.video_encoder or options.preset.get("encoder") or
+               _rawargs_encoder(options.preset) or CODECS.get(family, ""))
+    return family_supports_two_pass(family, encoder)
 
 
 def encoder_option_catalog(family: str) -> Dict[str, str]:
@@ -421,31 +739,114 @@ def _encoder_override_args(args: List[str], options: Dict[str, str]) -> List[str
 
 def escape_filter_arg(path):
     """Escape a path for use inside an ffmpeg filter graph argument."""
-    p = (path or "").replace("\\", "/")
-    p = p.replace(":", "\\:")
-    p = p.replace("'", "\\'")
+    p = str(path or "").replace("\\", "/")
+    for char in ("'", ":", ",", ";", "[", "]"):
+        p = p.replace(char, "\\" + char)
     return p
+
+
+def _dimension_factor(options: EncodeOptions) -> int:
+    try:
+        factor = int(getattr(options, "mod", 2) or 2)
+    except (TypeError, ValueError):
+        factor = 2
+    if factor < 2:
+        factor = 2
+    if factor % 2:
+        factor = 2
+    return factor
+
+
+def _round_dim(value: int, factor: int) -> int:
+    value = int(value)
+    if value <= 0:
+        return max(2, factor)
+    rounded = int(value / factor + 0.5) * factor
+    return max(2, rounded)
+
+
+def _round_offset(value: int) -> int:
+    return max(0, int(value) // 2 * 2)
+
+
+def _round_within(value: int, factor: int, maximum: int) -> int:
+    """Round to the dimension factor while never exceeding maximum."""
+    maximum = max(2, int(maximum))
+    rounded = _round_dim(min(int(value), maximum), factor)
+    while rounded > maximum and rounded > 2:
+        rounded -= factor
+        if rounded < 2:
+            rounded = maximum - (maximum % 2)
+            break
+    if rounded < 2:
+        rounded = 2
+    return rounded
+
+
+def _rotation_value(probe: ProbeInfo) -> int:
+    try:
+        return int(round(float(getattr(probe, "rotation", 0) or 0))) % 360
+    except (TypeError, ValueError):
+        return 0
+
+
+def _rotation_filter(probe: ProbeInfo) -> Optional[str]:
+    rotation = _rotation_value(probe)
+    if rotation == 90:
+        return "transpose=1"
+    if rotation == 270:
+        return "transpose=2"
+    return None
+
+
+def build_extra_filters(options: EncodeOptions) -> List[str]:
+    """Return denoise/deband/lut3d filters in their fixed processing order."""
+    filters: List[str] = []
+    denoise = str(getattr(options, "denoise", "off") or "off").strip().lower()
+    denoise_filter = DENOISE_FILTERS.get(denoise, "")
+    if denoise_filter:
+        filters.append(denoise_filter)
+    if bool(getattr(options, "deband", False)):
+        filters.append(DEBAND_FILTER)
+    lut_path = str(getattr(options, "lut_path", "") or "").strip()
+    if lut_path:
+        filters.append(f"lut3d='{escape_filter_arg(lut_path)}'")
+    return filters
 
 
 def build_filter_args(options: EncodeOptions, probe: ProbeInfo) -> List[str]:
     if (options.avisynth.enabled and options.avisynth.filter_mode == "script") or \
             Path(options.inputfile).suffix.lower() == ".avs":
         return []
-    if not options.resize and not options.deinterlace:
-        return []
+    rotation = _rotation_filter(probe)
+    extra = build_extra_filters(options)
+    if not options.resize and not options.deinterlace and not extra:
+        return [rotation] if rotation else []
     vf = []
+    if rotation:
+        vf.append(rotation)
     if options.resize:
+        factor = _dimension_factor(options)
+        rotated = _rotation_value(probe) in (90, 270)
+        src_w = probe.vheight if rotated else probe.vwidth
+        src_h = probe.vwidth if rotated else probe.vheight
         l, r, t, b = (options.crop_l, options.crop_r,
                       options.crop_t, options.crop_b)
-        cw = max(2, probe.vwidth - l - r)
-        ch = max(2, probe.vheight - t - b)
+        l = _round_offset(l)
+        t = _round_offset(t)
+        cw = _round_within(max(2, src_w - l - (r or 0)), factor, src_w - l)
+        ch = _round_within(max(2, src_h - t - (b or 0)), factor, src_h - t)
         if l or r or t or b:
             vf.append(f"crop={cw}:{ch}:{l}:{t}")
         w, h = options.width, options.height
-        if w and h and (w != probe.vwidth or h != probe.vheight):
-            vf.append(f"scale={w}:{h}")
+        if w and h:
+            rw = _round_dim(w, factor)
+            rh = _round_dim(h, factor)
+            if rw != src_w or rh != src_h:
+                vf.append(f"scale={rw}:{rh}:flags=lanczos")
     if options.deinterlace:
-        vf.append("yadif")
+        vf.append("bwdif=mode=send_frame:parity=auto:deint=interlaced")
+    vf.extend(extra)
     return vf
 
 
@@ -459,14 +860,22 @@ def _avisynth_filter_lines(options: EncodeOptions, probe: ProbeInfo) -> List[str
     if not options.resize and not options.deinterlace:
         return []
     lines = []
-    l, r, t, b = options.crop_l, options.crop_r, options.crop_t, options.crop_b
+    factor = _dimension_factor(options)
+    l, r, t, b = (options.crop_l, options.crop_r,
+                  options.crop_t, options.crop_b)
+    l = _round_offset(l)
+    t = _round_offset(t)
     if options.resize and (l or r or t or b):
-        cw = max(2, probe.vwidth - l - r)
-        ch = max(2, probe.vheight - t - b)
+        cw = _round_within(max(2, probe.vwidth - l - (r or 0)), factor,
+                           probe.vwidth - l)
+        ch = _round_within(max(2, probe.vheight - t - (b or 0)), factor,
+                           probe.vheight - t)
         lines.append(f"src = src.Crop({l}, {t}, {cw}, {ch})")
-    if options.resize and options.width and options.height and \
-            (options.width != probe.vwidth or options.height != probe.vheight):
-        lines.append(f"src = src.Spline36Resize({options.width}, {options.height})")
+    if options.resize and options.width and options.height:
+        rw = _round_dim(options.width, factor)
+        rh = _round_dim(options.height, factor)
+        if rw != probe.vwidth or rh != probe.vheight:
+            lines.append(f"src = src.Spline36Resize({rw}, {rh})")
     if options.deinterlace:
         lines.append('src = src.QTGMC(preset="Fast")')
     return lines
@@ -524,29 +933,32 @@ def build_input_plan(options: EncodeOptions, probe: ProbeInfo) -> InputPlan:
                          subtitle_index=0)
 
     script = build_avisynth_script(options, probe)
-    if options.outputfile:
-        script_path = os.path.join(
-            generated_files_dir(options, create=True),
-            Path(options.outputfile).stem + ".avs")
-    else:
-        script_path = os.path.join(
-            generated_files_dir(options, create=True),
-            Path(options.inputfile).stem + ".autoffmpeg.avs")
+    script_path = ""
     try:
+        if options.outputfile:
+            script_path = os.path.join(
+                generated_files_dir(options, create=True),
+                Path(options.outputfile).stem + ".avs")
+        else:
+            script_path = os.path.join(
+                generated_files_dir(options, create=True),
+                Path(options.inputfile).stem + ".autoffmpeg.avs")
         Path(script_path).write_text(script, encoding="utf-8")
-    except OSError:
-        # The eventual FFmpeg error is more useful than silently using an
-        # incomplete source. Keep the path in the command for diagnostics.
-        pass
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot write AviSynth script '{script_path}': {exc}") from exc
     return InputPlan(inputs=[input_path, script_path], video_index=1,
                      audio_index=0, subtitle_index=0,
                      generated_script=script_path, input_options=source_opts)
 
 
-def input_args(plan: InputPlan) -> List[str]:
+def input_args(plan: InputPlan,
+               trim_options: Optional[List[str]] = None) -> List[str]:
     args = []
+    trim_options = list(trim_options or [])
     for index, path in enumerate(plan.inputs):
         args += list(plan.input_options.get(index, []))
+        args += trim_options
         if Path(path).suffix.lower() == ".avs":
             args += ["-f", "avisynth"]
         args += ["-i", path]
@@ -580,22 +992,71 @@ def stream_ref(plan: InputPlan, kind: str, index: str = "0") -> str:
     return f"{source}:{kind}:{index}"
 
 
-def build_burn_filter(options: EncodeOptions, probe: ProbeInfo):
+def build_burn_filter(options: EncodeOptions, probe: ProbeInfo,
+                      input_plan: Optional[InputPlan] = None,
+                      source: Optional[str] = None):
     """Return a subtitles filter argument for text-subtitle burn-in, or None."""
     burned = [s for s in options.subs
               if s.enabled and s.burn and s.input_index < len(probe.subtitle_tracks)]
     if not burned:
         return None
-    sub = burned[0]
-    codec = (probe.subtitle_tracks[sub.input_index].get("codec_name") or "").lower()
-    if codec in BITMAP_SUB_CODECS:
-        return None  # handled by caller as an unsupported case
-    return f"subtitles=filename='{escape_filter_arg(options.inputfile)}':si={sub.input_index}"
+    if source is None:
+        if input_plan is not None and input_plan.inputs:
+            idx = input_plan.subtitle_index
+            source = (input_plan.inputs[idx]
+                      if 0 <= idx < len(input_plan.inputs)
+                      else input_plan.inputs[0])
+        else:
+            source = source_path(options)
+    filters = []
+    for sub in burned:
+        track = probe.subtitle_tracks[sub.input_index] or {}
+        codec = (track.get("codec_name") or "").lower()
+        if codec in BITMAP_SUB_CODECS:
+            continue
+        filters.append(
+            f"subtitles=filename='{escape_filter_arg(source)}'"
+            f":si={sub.input_index}")
+    if not filters:
+        return None
+    return ",".join(filters)
 
 
 # --------------------------------------------------------------------------- #
 # Video arguments
 # --------------------------------------------------------------------------- #
+
+
+def _resolve_encoder(options: EncodeOptions, family: str,
+                     preset: Optional[dict] = None) -> str:
+    preset = preset if preset is not None else options.preset
+    return (options.video_encoder or preset.get("encoder") or
+            _rawargs_encoder(preset) or CODECS.get(family, "libx264"))
+
+
+def _add_default_preset(args: List[str], family: str, encoder: str,
+                        preset: dict) -> None:
+    if "-preset" in args:
+        return
+    if family in ("x264", "x265", "x266"):
+        args += ["-preset", preset.get("xpreset", "medium")]
+    elif family == "av1":
+        enc = (encoder or "").lower()
+        if "svtav1" in enc or enc == "libsvtav1":
+            args += ["-preset", "8"]
+
+
+def _hw_override_options(options: EncodeOptions, hw: str) -> Dict[str, str]:
+    """Filter encoder overrides that make no sense for a hardware encoder."""
+    out = {}
+    for key, value in (options.encoder_options or {}).items():
+        flag = str(key).strip().lstrip("-")
+        if hw in ("vaapi", "videotoolbox") and flag in (
+                "preset", "tune", "x264-params", "x265-params", "crf",
+                "qp", "aq-mode", "psy-rd", "deblock", "ref", "bframes"):
+            continue
+        out[key] = value
+    return out
 
 
 def build_video_args(options: EncodeOptions, probe: ProbeInfo, passno: int = 0,
@@ -615,15 +1076,46 @@ def build_video_args(options: EncodeOptions, probe: ProbeInfo, passno: int = 0,
 
     if hw:
         enc = HW_ENCODERS.get((family, hw))
-        if enc and enc in options.available_encoders:
+        if enc and enc in (options.available_encoders or set()):
             args = ["-c:v", enc]
             if mode == "Quality (CRF)":
-                args += [HW_QUALITY_OPT[hw], str(quality)]
+                if hw == "nvenc":
+                    args += ["-preset", "p5", "-rc", "vbr",
+                             "-cq", str(quality), "-b:v", "0"]
+                elif hw == "qsv":
+                    args += ["-preset", "slower",
+                             "-global_quality", str(quality),
+                             "-look_ahead", "1"]
+                elif hw == "vaapi":
+                    args += ["-rc_mode", "ICQ",
+                             "-global_quality", str(quality)]
+                elif hw == "amf":
+                    args += ["-rc", "vbr", "-cq", str(quality)]
+                elif hw == "videotoolbox":
+                    args += ["-q:v", str(quality)]
+                else:
+                    args += [HW_QUALITY_OPT[hw], str(quality)]
             else:
-                args += ["-b:v", f"{bitrate}k"]
-            # Profile overrides target software encoders; for example,
-            # h264_vaapi does not support the software ``-preset`` option.
-            return args
+                if hw == "nvenc":
+                    args += ["-preset", "p5", "-rc", "vbr",
+                             "-b:v", f"{bitrate}k"]
+                elif hw == "qsv":
+                    args += ["-preset", "slower", "-b:v", f"{bitrate}k"]
+                elif hw == "vaapi":
+                    # -b:v selects VBR by default for VAAPI encoders.
+                    args += ["-b:v", f"{bitrate}k"]
+                elif hw == "amf":
+                    args += ["-rc", "vbr", "-b:v", f"{bitrate}k"]
+                else:
+                    args += ["-b:v", f"{bitrate}k"]
+            if options.mode == "2-pass bitrate":
+                if hw == "nvenc":
+                    args += ["-multipass", "2pass-full"]
+                else:
+                    log(f"[info] {hw} hardware encoding has no true 2-pass "
+                        "mode; using single-pass multipass/QVBR settings")
+            return _encoder_override_args(args,
+                                          _hw_override_options(options, hw))
         if enc:
             log(f"[info] {enc} not available: falling back to software "
                 f"{CODECS.get(family, 'encoder')}")
@@ -631,7 +1123,8 @@ def build_video_args(options: EncodeOptions, probe: ProbeInfo, passno: int = 0,
     preset_family = preset.get("family", "x264")
     forced = preset_family in CODECS and family != preset_family
     if "rawargs" in preset and not forced:
-        args = list(preset["rawargs"])
+        args = _parse_rawargs(preset["rawargs"])
+        encoder = _resolve_encoder(options, family, preset)
         if mode == "Quality (CRF)" and family_supports_quality(family):
             if family in ("x264", "x265", "vp9", "av1"):
                 if "-crf" not in args:
@@ -643,56 +1136,95 @@ def build_video_args(options: EncodeOptions, probe: ProbeInfo, passno: int = 0,
             elif family in ("mpeg4", "xvid", "mpeg2", "wmv") and \
                     "-qscale:v" not in args:
                 args += ["-qscale:v", str(quality)]
-        elif (mode in ("1-pass bitrate", "2-pass bitrate") and
-              family_supports_bitrate(family) and "-b:v" not in args
-              and "-crf" not in args and "-qscale:v" not in args):
-            args += ["-b:v", f"{bitrate}k"]
-            if mode == "2-pass bitrate" and family != "av1":
-                args += ["-pass", str(passno)]
+        elif mode in ("1-pass bitrate", "2-pass bitrate") and \
+                family_supports_bitrate(family):
+            if ("-b:v" not in args and "-crf" not in args and
+                    "-qscale:v" not in args):
+                args += ["-b:v", f"{bitrate}k"]
+            if mode == "2-pass bitrate":
+                if two_pass_supported(options, family):
+                    if "-pass" not in args:
+                        args += ["-pass", str(passno)]
+                else:
+                    log(f"[info] {family} encoder '{encoder}' does not "
+                        "support 2-pass; using 1-pass bitrate")
+        _add_default_preset(args, family, encoder, preset)
         return finish(args)
 
+    encoder = _resolve_encoder(options, family, preset)
     if mode == "Quality (CRF)":
-        encoder = options.video_encoder or preset.get("encoder") or CODECS[family]
-        if family in ("x264", "x265"):
-            return finish(["-c:v", encoder,
-                    "-preset", preset.get("xpreset", "medium"),
-                    "-crf", str(quality)])
-        if family == "x266":
-            return finish(["-c:v", encoder, "-qp", str(quality)])
-        if family == "av1":
-            return finish(["-c:v", encoder, "-crf", str(quality)])
-        if family == "vp9":
-            # libvpx-vp9 needs an explicit zero bitrate to enable CRF mode.
-            return finish(["-c:v", encoder, "-crf", str(quality),
-                           "-b:v", "0"])
-        return finish(["-c:v", CODECS[family], "-qscale:v", str(quality)])
-
-    if mode in ("1-pass bitrate", "2-pass bitrate"):
-        encoder = options.video_encoder or preset.get("encoder") or CODECS[family]
         if family in ("x264", "x265"):
             args = ["-c:v", encoder,
                     "-preset", preset.get("xpreset", "medium"),
-                    "-b:v", f"{bitrate}k"]
+                    "-crf", str(quality)]
+        elif family == "x266":
+            args = ["-c:v", encoder,
+                    "-preset", preset.get("xpreset", "medium"),
+                    "-qp", str(quality)]
+        elif family == "av1":
+            args = ["-c:v", encoder]
+            _add_default_preset(args, family, encoder, preset)
+            args += ["-crf", str(quality)]
+        elif family == "vp9":
+            # libvpx-vp9 needs an explicit zero bitrate to enable CRF mode.
+            args = ["-c:v", encoder, "-crf", str(quality), "-b:v", "0"]
+        else:
+            args = ["-c:v", CODECS[family], "-qscale:v", str(quality)]
+        return finish(args)
+
+    if mode in ("1-pass bitrate", "2-pass bitrate"):
+        args = ["-c:v", encoder]
+        if family in ("x264", "x265", "x266"):
+            args += ["-preset", preset.get("xpreset", "medium")]
+        elif family == "av1":
+            _add_default_preset(args, family, encoder, preset)
+        args += ["-b:v", f"{bitrate}k"]
+        if family in ("x264", "x265", "x266", "av1", "vp9"):
             maxr = int(bitrate * 1.25)
             args += ["-maxrate", f"{maxr}k", "-bufsize", f"{maxr * 2}k"]
-        else:
-            args = ["-c:v", encoder, "-b:v", f"{bitrate}k"]
-        if mode == "2-pass bitrate" and family != "av1":
-            # SVT-AV1 has no 2-pass mode.
-            args += ["-pass", str(passno)]
+        if mode == "2-pass bitrate":
+            if two_pass_supported(options, family):
+                args += ["-pass", str(passno)]
+            else:
+                log(f"[info] {family} encoder '{encoder}' does not support "
+                    "2-pass; using 1-pass bitrate")
         return finish(args)
     return finish(["-c:v", "copy"])
+
+
+def _split_x265_params(value: str) -> List[str]:
+    """Split an x265 parameter string on unescaped colons."""
+    parts, current, escaped = [], [], False
+    for char in str(value or ""):
+        if escaped:
+            current.append(char)
+            escaped = False
+        elif char == "\\":
+            current.append(char)
+            escaped = True
+        elif char == ":":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+    if current or parts:
+        parts.append("".join(current))
+    return [part for part in parts if part]
 
 
 def _external_param_args(value: str) -> List[str]:
     """Translate an FFmpeg x264/x265 parameter list to CLI options."""
     args = []
-    for item in str(value).split(":"):
+    for item in _split_x265_params(value):
         if not item:
             continue
         key, separator, parameter = item.partition("=")
-        args.append("--" + key)
+        args.append("--" + key.lstrip("-"))
         if separator:
+            parameter = parameter.strip()
+            if len(parameter) >= 2 and parameter[0] == parameter[-1] and \
+                    parameter[0] in ("'", '"'):
+                parameter = parameter[1:-1]
             args.append(parameter)
     return args
 
@@ -713,11 +1245,23 @@ def build_external_video_args(options: EncodeOptions, probe: ProbeInfo,
 
     ff_args = build_video_args(options, probe, passno=passno, log=log)
     translated = []
+    mapping = {
+        "-preset": "--preset", "-tune": "--tune", "-crf": "--crf",
+        "-qp": "--qp", "-b:v": "--bitrate", "-maxrate": "--vbv-maxrate",
+        "-bufsize": "--vbv-bufsize", "-profile:v": "--profile",
+        "-level": "--level-idc", "-level:v": "--level-idc",
+        "-pass": "--pass", "-threads": "--pools",
+    }
+    allowed = set(ENCODER_OPTION_CATALOG.get(encoder, {}))
+    for key in ("preset", "tune", "crf", "qp", "b:v", "maxrate", "bufsize",
+                "profile:v", "level", "pass"):
+        allowed.add(key)
     i = 0
     while i < len(ff_args):
         option = ff_args[i]
         value = ff_args[i + 1] if i + 1 < len(ff_args) else None
-        if option in ("-c:v", "-pix_fmt", "-tag:v", "-movflags"):
+        if option in ("-c:v", "-pix_fmt", "-tag:v", "-movflags", "-vf",
+                      "-map", "-r", "-frames:v"):
             i += 2 if value is not None else 1
             continue
         if option in ("-x264-params", "-x265-params"):
@@ -731,13 +1275,6 @@ def build_external_video_args(options: EncodeOptions, probe: ProbeInfo,
                     f"to {encoder}")
             i += 2
             continue
-        mapping = {
-            "-preset": "--preset", "-tune": "--tune", "-crf": "--crf",
-            "-qp": "--qp", "-b:v": "--bitrate", "-maxrate": "--vbv-maxrate",
-            "-bufsize": "--vbv-bufsize", "-profile:v": "--profile",
-            "-level": "--level-idc", "-level:v": "--level-idc",
-            "-pass": "--pass", "-threads": "--pools",
-        }
         if option in mapping:
             if value is None:
                 return None
@@ -745,15 +1282,20 @@ def build_external_video_args(options: EncodeOptions, probe: ProbeInfo,
             i += 2
             continue
         if option.startswith("-") and value is not None:
-            # Encoder option overrides use FFmpeg's option spelling, which is
-            # also the spelling used by the standalone x264/x265 tools.
-            translated += ["--" + option.lstrip("-")]
-            translated.append(str(value))
+            flag = option.lstrip("-")
+            if flag in allowed:
+                translated += ["--" + flag, str(value)]
+            else:
+                log(f"[info] ignoring FFmpeg option {option} for external "
+                    f"{encoder}")
             i += 2
+            continue
+        if option.startswith("-") and value is None:
+            i += 1
             continue
         return None
     if options.mode == "2-pass bitrate" and not any(
-            translated[i] == "--pass" for i in range(len(translated))):
+            item == "--pass" for item in translated):
         translated += ["--pass", str(passno)]
     return translated
 
@@ -763,7 +1305,9 @@ def build_external_video_args(options: EncodeOptions, probe: ProbeInfo,
 # --------------------------------------------------------------------------- #
 
 AUDIO_ENCODER = {"AAC": "aac", "MP3": "libmp3lame", "FLAC": "flac",
-                 "OGG (Vorbis)": "libvorbis", "AC-3": "ac3", "Copy": "copy"}
+                 "OGG (Vorbis)": "libvorbis", "AC-3": "ac3", "Copy": "copy",
+                 "Opus": "libopus", "OGG (Opus)": "libopus",
+                 "E-AC-3": "eac3", "DTS": "dca", "MP2": "mp2"}
 EXTERNAL_AUDIO_ENCODERS = {"lame": ("MP3", ".mp3"),
                            "faac": ("AAC", ".aac"),
                            "oggenc": ("OGG (Vorbis)", ".ogg")}
@@ -775,8 +1319,10 @@ def _external_audio_args(row: AudioSelection, output: str) -> List[str]:
     opts = row.encoder_options or {}
     raw = opts.get("__raw__", "")
     if raw:
-        import shlex
-        extra = shlex.split(raw, posix=os.name != "nt")
+        try:
+            extra = shlex.split(raw, posix=os.name != "nt")
+        except ValueError:
+            extra = []
     else:
         extra = []
     bitrate = str(row.bitrate)
@@ -787,6 +1333,42 @@ def _external_audio_args(row: AudioSelection, output: str) -> List[str]:
     if tool == "oggenc":
         return ["oggenc", "-b", bitrate, "-o", output] + extra + ["-"]
     return []
+
+
+def _source_channels(probe: ProbeInfo, input_index: int) -> int:
+    try:
+        track = probe.audio_tracks[input_index]
+        return int(track.get("channels", 0) or 0)
+    except (IndexError, TypeError, ValueError, AttributeError):
+        return 0
+
+
+def stereo_downmix_filter(source_channels: int) -> Optional[str]:
+    """Return a deterministic pan filter for >2 channel stereo downmix."""
+    try:
+        channels = int(source_channels or 0)
+    except (TypeError, ValueError):
+        return None
+    if channels <= 2:
+        return None
+    if channels >= 6:
+        return ("pan=stereo|c0=0.5*c0+0.5*c2+0.5*c4"
+                "|c1=0.5*c1+0.5*c2+0.5*c5")
+    return "pan=stereo|c0=0.5*c0+0.5*c2|c1=0.5*c1+0.5*c2"
+
+
+def _audio_pan_filter(row: AudioSelection, probe: ProbeInfo) -> Optional[str]:
+    if (row.codec or "") == "Copy":
+        return None
+    if str(row.channels) != "2":
+        return None
+    return stereo_downmix_filter(_source_channels(probe, row.input_index))
+
+
+def _external_audio_downmix(row: AudioSelection, probe: ProbeInfo) -> Optional[str]:
+    if str(row.channels) != "2":
+        return None
+    return stereo_downmix_filter(_source_channels(probe, row.input_index))
 
 
 def build_external_audio_jobs(options: EncodeOptions, probe: ProbeInfo,
@@ -806,6 +1388,7 @@ def build_external_audio_jobs(options: EncodeOptions, probe: ProbeInfo,
     jobs = []
     files = []
     source_plan = original_stream_plan(input_plan)
+    duration = effective_duration(probe, options)
     for output_index, row in enumerate(selected):
         tool = (row.encoder or "ffmpeg").lower()
         if tool == "ffmpeg":
@@ -823,28 +1406,25 @@ def build_external_audio_jobs(options: EncodeOptions, probe: ProbeInfo,
         tool_path = options.audio_tools.get(row.encoder,
                                             options.audio_tools.get(tool, tool))
         external[0] = tool_path
-        extract = [ffmpeg, "-hide_banner"] + input_args(source_plan)
-        if options.trim_start:
-            extract += ["-ss", options.trim_start]
-        if options.trim_end:
-            extract += ["-to", options.trim_end]
+        extract = ([ffmpeg, "-nostdin", "-hide_banner", "-y"] +
+                   input_args(source_plan, trim_input_args(options)))
         extract += ["-map", f"{source_plan.audio_index}:a:{row.input_index}",
                     "-vn", "-sn"]
+        pan = _external_audio_downmix(row, probe)
+        if pan:
+            extract += ["-af", pan]
         if row.channels in ("1", "2", "6", "8"):
             extract += ["-ac", row.channels]
         elif tool == "lame" and row.input_index < len(probe.audio_tracks):
-            source_channels = probe.audio_tracks[row.input_index].get("channels", 0)
-            try:
-                if int(source_channels or 0) > 2:
-                    extract += ["-ac", "2"]
-            except (TypeError, ValueError):
-                pass
+            source_channels = _source_channels(probe, row.input_index)
+            if source_channels > 2:
+                extract += ["-ac", "2"]
         if row.sampling != "auto":
             extract += ["-ar", row.sampling]
         extract += ["-f", "wav", "-"]
         jobs.append(EncodeJob(
             f"Audio {output_index} -> {Path(out).name} ({row.encoder})",
-            external, probe.duration, is_video=False,
+            external, duration, is_video=False,
             pipeline=[extract, external],
             cleanup=[out] if cleanup_outputs else []))
         files.append((output_index, out))
@@ -852,31 +1432,150 @@ def build_external_audio_jobs(options: EncodeOptions, probe: ProbeInfo,
 
 
 def compute_loudnorm(raw: str) -> dict:
-    """Parse loudnorm JSON measurement and return computed filter values."""
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
+    """Parse loudnorm JSON measurement and return measured values.
+
+    The returned I/TP values are the *initial* measured values.  Applying
+    ``target_offset`` is the job of the loudnorm filter itself; adding it
+    here would make two-pass normalisation over-compensate.
+    """
+    if not isinstance(raw, str) or not raw:
+        return {}
+    blocks = re.findall(r"\{[^{}]*\}", raw, re.S)
+    if not blocks:
         return {}
     try:
-        data = json.loads(m.group(0))
+        data = json.loads(blocks[-1])
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    try:
         input_i = float(data["input_i"])
         input_tp = float(data["input_tp"])
         input_lra = float(data["input_lra"])
         input_thresh = float(data["input_thresh"])
-        target_offset = float(data["target_offset"])
-    except (KeyError, ValueError, TypeError, json.JSONDecodeError):
+        target_offset = float(data.get("target_offset", 0.0))
+    except (KeyError, ValueError, TypeError):
+        return {}
+    values = (input_i, input_tp, input_lra, input_thresh, target_offset)
+    if not all(math.isfinite(v) for v in values):
         return {}
     return {
-        "I": f"{input_i + target_offset:.2f}",
-        "TP": f"{input_tp + target_offset:.2f}",
+        "I": f"{input_i:.2f}",
+        "TP": f"{input_tp:.2f}",
         "LRA": f"{input_lra:.2f}",
         "TH": f"{input_thresh:.2f}",
         "OFF": f"{target_offset:.2f}",
     }
 
 
+_UNRESOLVED_PARAM_RE = re.compile(
+    r":(?:measured_I|measured_TP|measured_LRA|measured_thresh|offset|"
+    r"measured_i|measured_tp|measured_lra|measured_thresh)=[^:,\[\]'\"]*"
+    r"__LN_[A-Z]+_\d+__")
+
+
+def strip_unresolved_loudnorm(cmd):
+    """Remove measured/offset loudnorm parameters whose tokens are unresolved.
+
+    Safe to call on any command list: only filter arguments containing
+    ``__LN_`` placeholders are modified.  The result is a valid single-pass
+    loudnorm filter rather than one with literal placeholders or bogus zeros.
+    """
+    if not isinstance(cmd, list):
+        return cmd
+    out = []
+    for part in cmd:
+        if isinstance(part, str) and "__LN_" in part:
+            part = _UNRESOLVED_PARAM_RE.sub("", part)
+            if "__LN_" in part:
+                # Remove any other parameter carrying an unresolved token.
+                part = re.sub(
+                    r":(?:measured_I|measured_TP|measured_LRA|"
+                    r"measured_thresh|offset)=[^:,\[\]'\"]*__LN_"
+                    r"[A-Z]+_\d+__", "", part)
+        out.append(part)
+    return out
+
+
+def _fmt_param(value, default) -> str:
+    try:
+        val = float(value if value is not None else default)
+    except (TypeError, ValueError):
+        val = float(default)
+    if not math.isfinite(val):
+        val = float(default)
+    return f"{val:g}"
+
+
+def loudnorm_base_filter(options: EncodeOptions) -> str:
+    """Return the configurable loudnorm target filter fragment."""
+    target_i = _fmt_param(getattr(options, "loudnorm_i", -16.0), -16.0)
+    target_tp = _fmt_param(getattr(options, "loudnorm_tp", -1.5), -1.5)
+    target_lra = _fmt_param(getattr(options, "loudnorm_lra", 11.0), 11.0)
+    return f"loudnorm=I={target_i}:TP={target_tp}:LRA={target_lra}"
+
+
+def _loudnorm_measure_filter(options: EncodeOptions) -> str:
+    return ("aresample=48000," + loudnorm_base_filter(options) +
+            ":print_format=json")
+
+
+def _loudnorm_encode_filter(options: EncodeOptions, output_index: int,
+                            pan: Optional[str] = None) -> str:
+    tokens = {
+        f"__LN_I_{output_index}__": "I",
+        f"__LN_TP_{output_index}__": "TP",
+        f"__LN_LRA_{output_index}__": "LRA",
+        f"__LN_TH_{output_index}__": "TH",
+        f"__LN_OFF_{output_index}__": "OFF",
+    }
+    filt = (loudnorm_base_filter(options) +
+            f":measured_I=__LN_I_{output_index}__"
+            f":measured_TP=__LN_TP_{output_index}__"
+            f":measured_LRA=__LN_LRA_{output_index}__"
+            f":measured_thresh=__LN_TH_{output_index}__"
+            f":offset=__LN_OFF_{output_index}__"
+            ":linear=true:print_format=summary")
+    if pan:
+        filt = pan + "," + filt
+    return "aresample=48000," + filt
+
+
+def _build_measure(options: EncodeOptions, probe: ProbeInfo, binaries,
+                   source_plan: InputPlan, row: AudioSelection,
+                   output_index: int, pan: Optional[str] = None) -> Measure:
+    ffmpeg = binaries.ffmpeg if binaries else "ffmpeg"
+    tokens = {
+        f"__LN_I_{output_index}__": "I",
+        f"__LN_TP_{output_index}__": "TP",
+        f"__LN_LRA_{output_index}__": "LRA",
+        f"__LN_TH_{output_index}__": "TH",
+        f"__LN_OFF_{output_index}__": "OFF",
+    }
+    measure_filter = _loudnorm_measure_filter(options)
+    if pan:
+        measure_filter = pan + "," + measure_filter
+    cmd = ([ffmpeg, "-nostdin", "-hide_banner"] +
+           input_args(source_plan, trim_input_args(options)) + [
+               "-map", f"{source_plan.audio_index}:a:{row.input_index}",
+               "-vn", "-sn",
+               "-af", measure_filter,
+               "-f", "null", "-"])
+    # Build a clean single-pass fallback command (without empty args).
+    fallback = ([ffmpeg, "-nostdin", "-hide_banner"] +
+                input_args(source_plan, trim_input_args(options)) + [
+                    "-map", f"{source_plan.audio_index}:a:{row.input_index}",
+                    "-vn", "-sn"])
+    if pan:
+        fallback += ["-af", pan]
+    fallback += ["-f", "null", "-"]
+    return Measure(cmd=cmd, tokens=tokens, fallback_cmd=fallback)
+
+
 def build_audio_plan(options: EncodeOptions, probe: ProbeInfo,
                      binaries=None, input_plan: Optional[InputPlan] = None,
-                     external_files=None) -> (
+                     external_files=None, log: Callable[[str], None] = lambda m: None) -> (
                          List[str], List[str], List[Measure], List[str]):
     """Return (codec_args, filter_complex, measures, audio_maps).
 
@@ -914,37 +1613,27 @@ def build_audio_plan(options: EncodeOptions, probe: ProbeInfo,
                 audio_maps += ["-map", f"{source_index}:a:0"]
                 codec_args += [f"-c:a:{output_index}", "copy"]
             continue
+        if codec not in AUDIO_ENCODER:
+            log(f"[warning] audio {output_index}: unsupported codec "
+                f"'{codec}'; skipping track")
+            continue
         is_copy = codec == "Copy"
         label = f"a{output_index}"
 
-        af = None
+        parts = []
+        pan = _audio_pan_filter(row, probe)
+        if pan:
+            parts.append(pan)
         if not is_copy:
             if options.gain:
-                af = f"volume={options.gain}dB"
+                parts.append(f"volume={options.gain}dB")
             elif options.normalize:
-                tokens = {
-                    f"__LN_I_{output_index}__": "I",
-                    f"__LN_TP_{output_index}__": "TP",
-                    f"__LN_LRA_{output_index}__": "LRA",
-                    f"__LN_TH_{output_index}__": "TH",
-                    f"__LN_OFF_{output_index}__": "OFF",
-                }
-                af = ("loudnorm=I=-16:TP=-1.5:LRA=11"
-                      f":measured_I=__LN_I_{output_index}__"
-                      f":measured_TP=__LN_TP_{output_index}__"
-                      f":measured_LRA=__LN_LRA_{output_index}__"
-                      f":measured_thresh=__LN_TH_{output_index}__"
-                      f":offset=__LN_OFF_{output_index}__"
-                      ":linear=true:print_format=summary")
-                measure_cmd = [
-                    binaries.ffmpeg if binaries else "ffmpeg",
-                    "-hide_banner",
-                ] + input_args(source_plan) + [
-                    "-map", f"{source_plan.audio_index}:a:{row.input_index}",
-                    "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json",
-                    "-f", "null", "-",
-                ]
-                measures.append(Measure(cmd=measure_cmd, tokens=tokens))
+                parts.append(_loudnorm_encode_filter(
+                    options, output_index, pan=None))
+                measures.append(_build_measure(
+                    options, probe, binaries, source_plan, row,
+                    output_index, pan=pan))
+        af = ",".join(parts) if parts else None
 
         if af:
             filter_complex.append(
@@ -1014,13 +1703,15 @@ def build_stream_args(options: EncodeOptions, probe: ProbeInfo,
     sub_args = []
     plan = input_plan or InputPlan(inputs=[options.inputfile])
     if options.batch:
-        if probe.has_video:
-            video_maps += ["-map", f"{plan.video_index}:v:0"]
+        # In batch mode map video even if the probe did not report one yet
+        # (streams may arrive from a script/playlist) and use :V to exclude
+        # attached cover-art pictures.
+        video_maps += ["-map", f"{plan.video_index}:V:0"]
         sub_maps += ["-map", f"{plan.subtitle_index}:s?"]
         sub_args += ["-c:s", "copy"]
         return video_maps, sub_maps, sub_args
     if probe.has_video:
-        video_maps += ["-map", f"{plan.video_index}:v:0"]
+        video_maps += ["-map", f"{plan.video_index}:V:0"]
 
     burned = {s.input_index for s in options.subs if s.enabled and s.burn}
     selected_subs = [s for s in options.subs if s.enabled and s.input_index not in burned]
@@ -1039,93 +1730,296 @@ def build_stream_args(options: EncodeOptions, probe: ProbeInfo,
 # --------------------------------------------------------------------------- #
 
 
+def _normalize_color_range(value: str, zscale: bool = False) -> str:
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if text in ("tv", "limited", "mpeg"):
+        return "limited" if zscale else "tv"
+    if text in ("pc", "full", "jpeg"):
+        return "full" if zscale else "pc"
+    return text
+
+
+def _hdr_pix_fmt(probe: ProbeInfo) -> str:
+    pf = str(getattr(probe, "pix_fmt", "") or "").lower()
+    if "444" in pf or pf.startswith("gbr"):
+        return "yuv444p10le"
+    if "422" in pf:
+        return "yuv422p10le"
+    return "yuv420p10le"
+
+
+def _color_metadata_opts(probe: ProbeInfo, prim: str = "", trc: str = "",
+                         space: str = "", include_chroma: bool = True) -> List[str]:
+    opts: List[str] = []
+    if prim:
+        opts += ["-color_primaries", prim]
+    if trc:
+        opts += ["-color_trc", trc]
+    if space:
+        opts += ["-colorspace", space]
+    rng = _normalize_color_range(getattr(probe, "color_range", ""))
+    if rng:
+        opts += ["-color_range", rng]
+    chroma = str(getattr(probe, "chroma_location", "") or "").strip()
+    if include_chroma and chroma:
+        opts += ["-chroma_sample_location", chroma]
+    return opts
+
+
+def sdr_color_opts(probe: ProbeInfo) -> List[str]:
+    """Return SDR color tags from explicit probe metadata when present."""
+    prim = str(getattr(probe, "color_primaries", "") or "").strip()
+    trc = str(getattr(probe, "color_trc", "") or "").strip()
+    space = str(getattr(probe, "colorspace", "") or "").strip()
+    opts = _color_metadata_opts(probe, prim, trc, space)
+    return opts
+
+
+def escape_x265_path(path: str) -> str:
+    """Escape a filesystem path for use inside x265's colon-separated params."""
+    p = str(path or "").replace("\\", "/")
+    # A colon separates x265 parameters, so it must be escaped.  This is also
+    # what protects Windows drive letters (C:/...) passed in the params.
+    p = p.replace(":", "\\:")
+    return p
+
+
+def _tree_x265_metrics(options: EncodeOptions, probe: ProbeInfo):
+    md = (getattr(probe, "master_display", "") or "").strip() or \
+        (options.masterdisplay or "").strip() or DEFAULT_MASTER
+    cl = (getattr(probe, "max_cll", "") or "").strip() or \
+        (options.maxcll or "").strip() or DEFAULT_CL
+    fall = (getattr(probe, "max_fall", "") or "").strip()
+    if fall:
+        if "," in str(cl):
+            first = str(cl).split(",", 1)[0].strip()
+            cl = f"{first},{fall}"
+        else:
+            cl = f"{cl},{fall}"
+    return md, cl
+
+
+def _x265_hdr_params(options: EncodeOptions, probe: ProbeInfo, prim: str,
+                     trc: str, space: str,
+                     dovi_x265_params: Optional[List[str]] = None,
+                     extra_params: Optional[List[str]] = None) -> str:
+    md, cl = _tree_x265_metrics(options, probe)
+    params = [
+        f"colorprim={prim}",
+        f"transfer={trc}",
+        f"colormatrix={space}",
+        f"master-display={md}",
+        f"max-cll={cl}",
+        "hdr10=1",
+        "repeat-headers=1",
+        "hdr10-opt=1",
+    ]
+    if dovi_x265_params:
+        params.extend(dovi_x265_params)
+    if extra_params:
+        params.extend(extra_params)
+    return ":".join(str(p) for p in params if p)
+
+
+def _dovi_profile_label(value):
+    """Return (major_profile, real_label, convert_to_81_label_or_None)."""
+    if value is None:
+        return 8, "8.1", "8.1"
+    text = str(value).strip()
+    if not text:
+        return 8, "8.1", "8.1"
+    try:
+        number = float(text)
+    except ValueError:
+        return 8, "8.1", "8.1"
+    major = int(number)
+    if number == 8.4 or text.startswith("8.4"):
+        return major, "8.4", None
+    if number in (5, 7):
+        return major, "8.1", "8.1"
+    if number in (9, 10):
+        return major, str(major), None
+    if major == 8 or text in ("8", "8.1"):
+        return 8, "8.1", None
+    return major, text, None
+
+
 def hdr_parts(options: EncodeOptions, probe: ProbeInfo, family: str,
               bitrate: int, dovi_x265_params: Optional[List[str]] = None) -> dict:
     m = options.hdr_mode
     out = {"pix": None, "opts": [], "vf": [], "note": None, "force": None}
-    md = (options.masterdisplay or "").strip() or DEFAULT_MASTER
-    cl = (options.maxcll or "").strip() or DEFAULT_CL
+    md, cl = _tree_x265_metrics(options, probe)
 
     if m == "Auto (match source)":
         if not probe.source_hdr_info:
             return out
         prim, trc, space = probe.source_hdr_info
-        out["pix"] = "yuv420p10le"
-        out["opts"] += ["-color_primaries", prim, "-color_trc", trc,
-                        "-colorspace", space]
-        if family == "x265":
-            out["opts"] += ["-x265-params",
-                            f"colorprim={prim}:transfer={trc}:colormatrix={space}"
-                            f":master-display={md}:max-cll={cl}"]
+        out["pix"] = _hdr_pix_fmt(probe)
+        out["opts"] += _color_metadata_opts(probe, prim, trc, space)
+        target_family = family
+        if not family_supports_hdr(family):
+            out["force"] = "x265"
+            out["note"] = "HDR requires x265/AV1/VP9 (10-bit); using x265."
+            target_family = "x265"
+        if target_family == "x265":
+            out["opts"] += [
+                "-x265-params",
+                _x265_hdr_params(options, probe, prim, trc, space,
+                                 dovi_x265_params)]
         return out
 
     if m == "SDR (tone map to BT.709)":
+        prim, trc, space = probe.source_hdr_info or (
+            "bt2020", "smpte2084", "bt2020nc")
+        rng = _normalize_color_range(
+            getattr(probe, "color_range", ""), zscale=True) or "limited"
         out["pix"] = "yuv420p"
-        out["vf"] = ["format=gbrpf32le,zscale=transfer=linear:npl=100,"
-                     "tonemap=hable,zscale=transfer=bt709:primaries=bt709,"
-                     "format=yuv420p"]
+        out["vf"] = [
+            (f"zscale=matrixin={space}:primariesin={prim}:transferin={trc}:"
+             f"rangein={rng}:transfer=linear:npl=100"),
+            "format=gbrpf32le",
+            "tonemap=mobius",
+            "zscale=matrix=bt709:transfer=bt709:primaries=bt709:range=limited",
+            "format=yuv420p",
+        ]
         out["opts"] += ["-color_primaries", "bt709", "-color_trc", "bt709",
-                        "-colorspace", "bt709"]
+                        "-colorspace", "bt709", "-color_range", "tv"]
+        out["note"] = ("SDR tone mapping uses zscale/tonemap; ensure FFmpeg "
+                       "was built with zimg/zscale support.")
         return out
 
     if m in HARD_HDR_MODES:
-        trc = "smpte2084" if m != "HLG (BT.2020 / HLG)" else "arib-std-b67"
-        out["pix"] = "yuv420p10le"
-        out["opts"] += ["-color_primaries", "bt2020", "-color_trc", trc,
-                        "-colorspace", "bt2020nc"]
-        if family != "x265":
+        trc = "smpte2084"
+        if m == "HLG (BT.2020 / HLG)":
+            trc = "arib-std-b67"
+        out["pix"] = _hdr_pix_fmt(probe)
+        out["opts"] += _color_metadata_opts(probe, "bt2020", trc, "bt2020nc")
+        target_family = family
+        if not family_supports_hdr(family):
+            target_family = "x265"
             out["force"] = "x265"
-            out["note"] = "HDR requires x265 (10-bit HEVC)."
-        if m == "HDR10+ (dynamic metadata)":
-            jf = (options.hdr_meta or "").strip()
-            if jf and os.path.exists(jf) and os.path.getsize(jf) > 0:
-                out["opts"] += ["-x265-params",
-                                f"colorprim=bt2020:transfer=smpte2084:"
-                                f"colormatrix=bt2020nc:master-display={md}:"
-                                f"max-cll={cl}:dhdr10-info='{jf}':dhdr10-opt=1"]
-            else:
-                out["opts"] += ["-x265-params",
-                                f"colorprim=bt2020:transfer=smpte2084:"
-                                f"colormatrix=bt2020nc:master-display={md}:"
-                                f"max-cll={cl}"]
-                out["note"] = ("HDR10+ metadata file missing or empty: "
-                               "encoding static HDR10 instead.")
-        elif m == "Dolby Vision (source RPU)":
-            b = max(bitrate, 1000)
-            out["opts"] += ["-maxrate", f"{b}k", "-bufsize", f"{b * 2}k"]
-            if dovi_x265_params:
-                out["opts"] += ["-x265-params",
-                                f"colorprim=bt2020:transfer=smpte2084:"
-                                f"colormatrix=bt2020nc:master-display={md}:"
-                                f"max-cll={cl}:"
-                                + ":".join(dovi_x265_params)]
-            else:
-                out["opts"] += ["-x265-params",
-                                f"colorprim=bt2020:transfer=smpte2084:"
-                                f"colormatrix=bt2020nc:master-display={md}:"
-                                f"max-cll={cl}"]
-                out["note"] = ("Dolby Vision RPU not available: encoding "
-                               "static HDR10 instead.")
-        else:
-            out["opts"] += ["-x265-params",
-                            f"colorprim=bt2020:transfer={trc}:"
-                            f"colormatrix=bt2020nc:master-display={md}:"
-                            f"max-cll={cl}"]
+            out["note"] = "HDR requires x265/AV1/VP9 (10-bit); using x265."
+
+        if target_family == "x265":
+            extra = []
+            if m == "HDR10+ (dynamic metadata)":
+                jf = (options.hdr_meta or "").strip()
+                if jf and os.path.exists(jf) and os.path.getsize(jf) > 0:
+                    extra += [f"dhdr10-info={escape_x265_path(jf)}",
+                              "dhdr10-opt=1"]
+                else:
+                    out["note"] = ("HDR10+ metadata file missing or empty: "
+                                   "encoding static HDR10 instead.")
+            elif m == "Dolby Vision (source RPU)":
+                if dovi_x265_params:
+                    pass
+                else:
+                    out["note"] = ("Dolby Vision RPU not available: encoding "
+                                   "static HDR10 instead.")
+                b = max(int(bitrate or 0), 1000)
+                out["opts"] += ["-maxrate", f"{b}k", "-bufsize", f"{b * 2}k"]
+            out["opts"] += [
+                "-x265-params",
+                _x265_hdr_params(options, probe, "bt2020", trc, "bt2020nc",
+                                 dovi_x265_params if m ==
+                                 "Dolby Vision (source RPU)" else None,
+                                 extra)]
+        elif target_family == "av1":
+            # libsvtav1/11+ and libaom use explicit 10-bit pix_fmt and standard
+            # color tags; no x265-specific options are emitted.
+            pass
+        elif target_family == "vp9":
+            pass
     return out
 
 
-# --------------------------------------------------------------------------- #
-# Dolby Vision (dovi_tool) planning
-# --------------------------------------------------------------------------- #
+def _split_x265_param_string(value: str) -> List[str]:
+    return _split_x265_params(value)
+
+
+def merge_video_option_args(video_args: List[str],
+                            hdr_opts: List[str]) -> List[str]:
+    """Merge HDR/look options into video args with a single x265-params.
+
+    ``-x265-params`` from encoder overrides (in ``video_args``) is merged with
+    HDR/DV generated parameters using key=value deduplication where the user
+    override wins.  Duplicate maxrate/bufsize and color flags are also removed.
+    """
+    video_args = list(video_args or [])
+    hdr_opts = list(hdr_opts or [])
+    existing_x265 = []
+    cleaned_video = []
+    i = 0
+    while i < len(video_args):
+        item = video_args[i]
+        if item == "-x265-params" and i + 1 < len(video_args):
+            existing_x265.extend(_split_x265_param_string(video_args[i + 1]))
+            i += 2
+            continue
+        cleaned_video.append(item)
+        i += 1
+    hdr_x265 = []
+    cleaned_hdr = []
+    hdr_flags = set()
+    i = 0
+    while i < len(hdr_opts):
+        item = hdr_opts[i]
+        if item == "-x265-params" and i + 1 < len(hdr_opts):
+            hdr_x265.extend(_split_x265_param_string(hdr_opts[i + 1]))
+            i += 2
+            continue
+        if item.startswith("-") and i + 1 < len(hdr_opts) and \
+                not hdr_opts[i + 1].startswith("-"):
+            if item in ("-maxrate", "-bufsize") and item in cleaned_video:
+                i += 2
+                continue
+        cleaned_hdr.append(item)
+        hdr_flags.add(item)
+        i += 1
+
+    # Remove HDR flags already explicitly supplied by video_args.
+    final_hdr = []
+    i = 0
+    video_flags = {a for a in cleaned_video if isinstance(a, str) and
+                   a.startswith("-")}
+    while i < len(cleaned_hdr):
+        item = cleaned_hdr[i]
+        if item in video_flags and i + 1 < len(cleaned_hdr) and \
+                not cleaned_hdr[i + 1].startswith("-"):
+            i += 2
+            continue
+        if item in video_flags and item not in ("-color_range",):
+            i += 1
+            continue
+        final_hdr.append(item)
+        i += 1
+
+    merged = list(cleaned_video)
+    if hdr_x265 or existing_x265:
+        ordered: Dict[str, str] = {}
+        for entry in hdr_x265 + existing_x265:
+            if not entry:
+                continue
+            key, sep, value = entry.partition("=")
+            if sep:
+                ordered[key] = value
+            else:
+                ordered[entry] = ""
+        parts = [f"{k}={v}" if v != "" else k for k, v in ordered.items()]
+        merged += ["-x265-params", ":".join(parts)]
+    merged += final_hdr
+    return merged
 
 
 def plan_dovi(options: EncodeOptions, probe: ProbeInfo, binaries=None,
               log: Callable[[str], None] = lambda m: None):
     """Plan RPU extraction / conversion jobs and x265 params, or return None.
 
-    Returns a dict with keys: pre_jobs, cleanup, x265_params.
+    Returns a dict with keys: pre_jobs, cleanup, x265_params, note.
     """
-    empty = {"pre_jobs": [], "cleanup": [], "x265_params": []}
+    empty = {"pre_jobs": [], "cleanup": [], "x265_params": [], "note": None}
     if options.hdr_mode != "Dolby Vision (source RPU)":
         return empty
     if not probe.source_dv:
@@ -1137,7 +2031,17 @@ def plan_dovi(options: EncodeOptions, probe: ProbeInfo, binaries=None,
             "Use the FFmpeg tab to install it.")
         return empty
 
-    profile = probe.dv_profile or 8
+    major, final_profile, converted_label = _dovi_profile_label(probe.dv_profile)
+    profile_raw = probe.dv_profile
+    resizing = bool(options.resize and (
+        options.crop_l or options.crop_r or options.crop_t or options.crop_b or
+        (options.width and options.width != (getattr(probe, "vwidth", 0) or options.width)) or
+        (options.height and options.height != (getattr(probe, "vheight", 0) or options.height))))
+    note = None
+    if resizing or options.deinterlace:
+        note = ("Dolby Vision RPU will not match a resized/cropped/deinterlaced "
+                "video stream; disable those filters or use a non-DV workflow.")
+        log(f"[warning] Dolby Vision: {note}")
     ffmpeg = binaries.ffmpeg if binaries else "ffmpeg"
     token = uuid.uuid4().hex[:8]
     tmp = generated_files_dir(options, create=True)
@@ -1145,48 +2049,61 @@ def plan_dovi(options: EncodeOptions, probe: ProbeInfo, binaries=None,
     rpu_path = os.path.join(tmp, f"autoffmpeg_dovi_{token}.bin")
     cleanup = [hevc_path, rpu_path]
     if options.bluray.enabled:
-        source_input = (bluray_input_options(options.bluray) +
-                        ["-i", bluray_url(options.bluray)])
+        source_opts = bluray_input_options(options.bluray)
+        source_url = bluray_url(options.bluray)
     else:
-        source_input = ["-i", options.inputfile]
+        source_opts = []
+        source_url = options.inputfile
+    source_input = (["-nostdin", "-hide_banner", "-y"] + list(source_opts) +
+                    trim_input_args(options) + ["-i", source_url])
 
     pre_jobs = [
         EncodeJob("Extract HEVC elementary stream",
-                  [ffmpeg, "-y"] + source_input + ["-map", "0:v:0",
+                  [ffmpeg] + source_input + ["-map", "0:v:0",
                    "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb",
                    "-f", "hevc", hevc_path],
-                  duration=0.0, is_video=False),
+                  duration=effective_duration(options=options, probe=probe),
+                  is_video=False),
     ]
 
-    # dovi_tool's conversion modes apply while extracting the RPU; ``convert``
-    # itself expects a complete HEVC bitstream, not the binary RPU output.
-    # Profiles 5 and 7 must be converted to an 8.1-compatible RPU for an
-    # HDR10 base layer. Profile 8 is also signalled as 8.1 for x265.
+    # dovi_tool conversion modes: profile 5 uses mode 5 (preserve mapping),
+    # profile 7 uses mode 2; profile 8.4 and 9/10 keep their real labelling.
     extract_cmd = [dovi]
-    if profile in (5, 7):
-        extract_cmd += ["--mode", "3" if profile == 5 else "2"]
+    mode = None
+    if major == 5:
+        mode = "5"
+    elif major == 7:
+        mode = "2"
+    if mode:
+        extract_cmd += ["--mode", mode]
     extract_cmd += ["extract-rpu", hevc_path, "-o", rpu_path]
-    pre_jobs.append(EncodeJob(
-        "Extract Dolby Vision RPU" +
-        (" (convert to 8.1)" if profile in (5, 7) else ""),
-        extract_cmd, duration=0.0, is_video=False))
+    label = "Extract Dolby Vision RPU"
+    if converted_label:
+        label += f" (convert to {converted_label})"
+    pre_jobs.append(EncodeJob(label, extract_cmd,
+                              duration=0.0, is_video=False))
 
     final_rpu = rpu_path
-    final_profile = "8.1" if profile in (5, 7, 8) else str(profile)
-    if profile in (5, 7):
-        log(f"[info] Dolby Vision profile {profile}: converting RPU to 8.1 "
-            "(HDR10 base)")
-
-    x265_params = [f"dolby-vision-rpu={final_rpu}",
+    if converted_label:
+        log(f"[info] Dolby Vision profile {profile_raw if profile_raw is not None else 8}: "
+            f"converting RPU to {converted_label} (HDR10 base)")
+    else:
+        log(f"[info] Dolby Vision profile {profile_raw}: keeping profile "
+            f"{final_profile}")
+    x265_params = [f"dolby-vision-rpu={escape_x265_path(final_rpu)}",
                    f"dolby-vision-profile={final_profile}"]
     log(f"[info] Dolby Vision: injecting RPU (profile {final_profile}) via dovi_tool")
     return {"pre_jobs": pre_jobs, "cleanup": cleanup,
-            "x265_params": x265_params}
+            "x265_params": x265_params, "note": note}
 
 
 # --------------------------------------------------------------------------- #
 # Job assembly
 # --------------------------------------------------------------------------- #
+
+
+def _is_mp4_family_output(path) -> bool:
+    return Path(str(path or "")).suffix.lower() in (".mp4", ".mov", ".m4v")
 
 
 def default_output(options: EncodeOptions, probe: ProbeInfo) -> str:
@@ -1227,6 +2144,18 @@ def resolve_outputfile(options: EncodeOptions, probe: ProbeInfo) -> str:
     return base + "." + container
 
 
+def atomic_output_path(output: str) -> str:
+    """Return a sibling temporary path keeping the final extension.
+
+    The worker renames it over *output* only after a successful exit code,
+    so a failed or cancelled encode never truncates an existing file.
+    """
+    if not output:
+        return output
+    path = Path(output)
+    return str(path.with_name(path.stem + ".part" + path.suffix))
+
+
 def normalize_output(options: EncodeOptions, probe: ProbeInfo) -> str:
     options.outputfile = resolve_outputfile(options, probe)
     if not options.output_base:
@@ -1234,45 +2163,104 @@ def normalize_output(options: EncodeOptions, probe: ProbeInfo) -> str:
     return options.outputfile
 
 
+def _explicit_profile(video_args: List[str]) -> str:
+    for i, item in enumerate(video_args or []):
+        if item == "-profile:v" and i + 1 < len(video_args):
+            return str(video_args[i + 1]).strip().lower()
+    return ""
+
+
+def default_pix_fmt_for(options: EncodeOptions, probe: ProbeInfo,
+                        family: str, hw: Optional[str],
+                        video_args: List[str], hdr: dict) -> Optional[str]:
+    """Choose an output pixel format, preserving 10-bit/HDR sources."""
+    if "-pix_fmt" in (video_args or []):
+        return None
+    if hdr and hdr.get("pix"):
+        if hw in ("vaapi", "qsv"):
+            return None
+        return hdr["pix"]
+    if hw:
+        return None
+    if family not in ("x264", "x265", "x266", "vp9", "av1"):
+        return None
+    pf = str(getattr(probe, "pix_fmt", "") or "").lower()
+    profile = _explicit_profile(video_args)
+    eight_bit_profile = profile in (
+        "main", "baseline", "high", "main444-8", "0", "1")
+    if profile in ("main10", "main12", "main422-10", "main444-10",
+                   "high10", "high422", "high444", "2", "3"):
+        eight_bit_profile = False
+    source_10 = ("10" in pf or "12" in pf) and not eight_bit_profile
+    if source_10:
+        if "444" in pf or pf.startswith("gbr"):
+            return "yuv444p10le"
+        if "422" in pf:
+            return "yuv422p10le"
+        return "yuv420p10le"
+    if family in ("x265", "av1", "vp9") and not eight_bit_profile:
+        if "444" in pf or pf.startswith("gbr"):
+            return "yuv444p10le"
+        if "422" in pf:
+            return "yuv422p10le"
+        return "yuv420p10le"
+    if family == "x264":
+        return "yuv420p"
+    return "yuv420p"
+
+
 def _video_core(options: EncodeOptions, probe: ProbeInfo, binaries, family,
                 hw, vf, passlog, hdr, video_args,
                 input_plan: Optional[InputPlan] = None,
                 extra_inputs: Optional[List[str]] = None) -> List[str]:
     """Common video-encoding prefix shared by muxed and raw outputs."""
-    cmd = [binaries.ffmpeg if binaries else "ffmpeg", "-y",
+    ffmpeg = binaries.ffmpeg if binaries else "ffmpeg"
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-y",
            "-progress", "pipe:1", "-nostats"]
     init = HW_INIT.get(hw, []) if hw else []
     if init:
         cmd += init
     if hw == "vaapi":
         cmd += ["-vaapi_device", detect_vaapi_device()]
-    cmd += input_args(input_plan or InputPlan(inputs=[options.inputfile]))
+    cmd += hwaccel_input_args(options)
+    cmd += input_args(input_plan or InputPlan(inputs=[options.inputfile]),
+                      trim_input_args(options))
     for path in extra_inputs or []:
         cmd += ["-i", path]
-    if options.trim_start:
-        cmd += ["-ss", options.trim_start]
-    if options.trim_end:
-        cmd += ["-to", options.trim_end]
 
     all_vf = list(vf)
     if hw in ("vaapi", "qsv") and "hwupload" not in ",".join(all_vf):
-        all_vf.append("format=nv12,hwupload")
+        ten_bit = (hdr_active(options, probe) or
+                   "10" in str(hdr.get("pix") or "") or
+                   "10" in str(getattr(probe, "pix_fmt", "") or ""))
+        upload_fmt = "p010le" if ten_bit else "nv12"
+        all_vf.append(f"format={upload_fmt},hwupload")
     if all_vf:
         cmd += ["-vf", ",".join(all_vf)]
     if options.framerate != "automatic":
         cmd += ["-r", options.framerate]
     if options.vframes:
         cmd += ["-frames:v", options.vframes]
-    cmd += video_args
-    if hdr["opts"]:
-        cmd += hdr["opts"]
+
+    hdr_opts = list(hdr.get("opts") or [])
+    sdr_opts = []
+    if "-color_primaries" not in hdr_opts:
+        sdr_opts = sdr_color_opts(probe)
+    merged = merge_video_option_args(video_args, hdr_opts + sdr_opts)
+    if hw:
+        filtered = []
+        idx = 0
+        while idx < len(merged):
+            if merged[idx] == "-x265-params" and idx + 1 < len(merged):
+                idx += 2
+                continue
+            filtered.append(merged[idx])
+            idx += 1
+        merged = filtered
+    cmd += merged
     if passlog:
         cmd += ["-passlogfile", passlog]
-    has_pix = any(a == "-pix_fmt" for a in video_args)
-    pix = hdr["pix"]
-    if not pix and not hw and not has_pix and \
-            family in ("x264", "x265", "x266", "vp9", "av1"):
-        pix = "yuv420p"
+    pix = default_pix_fmt_for(options, probe, family, hw, merged, hdr)
     if pix:
         cmd += ["-pix_fmt", pix]
     return cmd
@@ -1295,10 +2283,25 @@ def _base_cmd(options: EncodeOptions, probe: ProbeInfo, binaries,
         cmd += ["-movflags", "+faststart"]
     if options.keep_metadata:
         cmd += ["-map_metadata", "0"]
+    else:
+        cmd += ["-map_metadata", "-1"]
     if options.keep_chapters:
         cmd += ["-map_chapters", "0"]
-    cmd += ["-threads", "0", "-y", options.outputfile]
+    else:
+        cmd += ["-map_chapters", "-1"]
+    cmd += ["-threads", "0", atomic_output_path(options.outputfile)]
     return cmd
+
+
+def _unique_passlog(base_dir: str) -> str:
+    return os.path.join(base_dir, f"autoffmpeg2pass_{uuid.uuid4().hex[:8]}")
+
+
+def _passlog_cleanup(passlog: Optional[str]) -> List[str]:
+    if not passlog:
+        return []
+    return [passlog + suffix for suffix in (
+        "-0.log", "-0.log.mbtree", "-0.log.cutree", "-0.log.mbtree.temp")]
 
 
 def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
@@ -1313,11 +2316,12 @@ def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
     input_plan = build_input_plan(options, probe)
     script_cleanup = ([input_plan.generated_script]
                       if input_plan.generated_script and
-                      (not options.avisynth.keep_generated_script or
+                      (not options.avisynth.keep_generated_script and
                        not options.keep_generated_files) else [])
     base_dir = generated_files_dir(options, create=True)
     stem = Path(options.outputfile or options.inputfile).stem
     jobs: List[EncodeJob] = []
+    duration = effective_duration(probe, options)
 
     family = effective_family(options, probe)
     mode = options.mode
@@ -1334,42 +2338,61 @@ def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
         vfmt, vext = VIDEO_RAW_FORMATS.get(family, ("matroska", ".mkv"))
         vout = os.path.join(base_dir, f"{stem}_video{vext}")
         dovi = plan_dovi(options, probe, binaries, log)
+        if dovi.get("note"):
+            log(f"[info] HDR: {dovi['note']}")
         hdr = hdr_parts(options, probe, family, bitrate, dovi["x265_params"])
         if hdr.get("note"):
             log(f"[info] HDR: {hdr['note']}")
+        if hdr.get("force"):
+            log(f"[warning] HDR: forcing family {hdr['force']}")
         vf = build_filter_args(options, probe) + hdr["vf"]
-        burn = build_burn_filter(options, probe)
+        burn = build_burn_filter(options, probe, input_plan)
         if burn:
             vf.append(burn)
-        passlog = (os.path.join(generated_files_dir(options, create=True),
-                                "autoffmpeg2pass")
-                   if mode == "2-pass bitrate" else None)
+        elif any(s.enabled and s.burn for s in options.subs):
+            log("[info] burn-in of bitmap subtitles is not supported; "
+                "select a text subtitle track")
+        actual_two_pass = (mode == "2-pass bitrate" and
+                           two_pass_supported(options, family) and not hw)
+        if mode == "2-pass bitrate" and not actual_two_pass:
+            if not two_pass_supported(options, family):
+                log(f"[info] {family} encoder does not support 2-pass; "
+                    "using 1-pass bitrate")
+            elif hw:
+                log(f"[info] hardware encoder ({hw}) uses single-pass "
+                    "multipass encoding instead of 2-pass")
+        passlog = _unique_passlog(base_dir) if actual_two_pass else None
         cleanup = [] if options.keep_generated_files else list(dovi["cleanup"])
         cleanup += script_cleanup
         if passlog and not options.keep_generated_files:
-            cleanup += [passlog + "-0.log", passlog + "-0.log.mbtree"]
+            cleanup += _passlog_cleanup(passlog)
 
-        def vcmd(video_args):
+        def vcmd(video_args, passno=0):
             core = _video_core(options, probe, binaries, family, hw, vf,
                                passlog, hdr, video_args, input_plan)
-            return core + ["-an", "-sn", "-f", vfmt, "-threads", "0",
-                           "-y", vout]
+            if passno == 1:
+                return core + [
+                    "-map", f"{input_plan.video_index}:V:0",
+                    "-an", "-sn", "-dn", "-f", "null", os.devnull]
+            return core + [
+                "-map", f"{input_plan.video_index}:V:0",
+                "-an", "-sn", "-f", vfmt, "-threads", "0", vout]
 
         jobs = list(dovi["pre_jobs"])
-        if mode == "2-pass bitrate":
+        if actual_two_pass:
             jobs.append(EncodeJob(
                 f"Pass 1 -> {Path(vout).name}",
-                vcmd(build_video_args(options, probe, 1, log)),
-                probe.duration))
+                vcmd(build_video_args(options, probe, 1, log), 1),
+                duration))
             jobs.append(EncodeJob(
                 f"Pass 2 -> {Path(vout).name}",
-                vcmd(build_video_args(options, probe, 2, log)),
-                probe.duration, cleanup=cleanup))
+                vcmd(build_video_args(options, probe, 2, log), 2),
+                duration, cleanup=cleanup))
         else:
             jobs.append(EncodeJob(
                 f"Video -> {Path(vout).name}",
-                vcmd(build_video_args(options, probe, 0, log)),
-                probe.duration, cleanup=cleanup))
+                vcmd(build_video_args(options, probe, 0, log), 0),
+                duration, cleanup=cleanup))
 
     external_jobs, _ = build_external_audio_jobs(
         options, probe, input_plan, binaries, output_dir=base_dir,
@@ -1389,14 +2412,19 @@ def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
                              .get("codec_name", "") or "").lower()
             fmt, ext = SOURCE_AUDIO_FORMATS.get(src_codec, (None, None))
             if fmt is None:
-                log(f"[info] audio {i}: cannot extract codec '{src_codec}'; "
-                    "skipping")
+                log(f"[warning] audio {i}: cannot extract codec "
+                    f"'{src_codec or 'unknown'}'; skipping track")
                 continue
             aargs = ["-c:a", "copy"]
         else:
+            if codec not in AUDIO_ENCODER:
+                log(f"[warning] audio {i}: unsupported codec '{codec}'; "
+                    "skipping track")
+                continue
             fmt, ext = AUDIO_RAW_FORMATS.get(codec, (None, None))
             if fmt is None:
-                log(f"[info] audio {i}: unsupported codec '{codec}'; skipping")
+                log(f"[warning] audio {i}: no raw output format for "
+                    f"'{codec}'; skipping track")
                 continue
             aargs = ["-c:a", AUDIO_ENCODER[codec]]
             if codec != "FLAC":
@@ -1407,39 +2435,42 @@ def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
                 aargs += ["-ar", row.sampling]
 
         aout = os.path.join(base_dir, f"{stem}_audio{i}{ext}")
-        cmd = [ffmpeg, "-y", "-progress", "pipe:1", "-nostats"]
-        cmd += input_args(source_plan)
-        if options.trim_start:
-            cmd += ["-ss", options.trim_start]
-        if options.trim_end:
-            cmd += ["-to", options.trim_end]
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-y", "-progress",
+               "pipe:1", "-nostats"]
+        cmd += input_args(source_plan, trim_input_args(options))
         cmd += ["-map", f"{source_plan.audio_index}:a:{row.input_index}"] + aargs
         measures: List[Measure] = []
         if codec != "Copy":
+            filters = []
+            pan = _audio_pan_filter(row, probe)
+            if pan:
+                filters.append(pan)
             if options.gain:
-                cmd += ["-af", f"volume={options.gain}dB"]
+                filters.append(f"volume={options.gain}dB")
             elif options.normalize:
+                filters.append("aresample=48000," +
+                               _loudnorm_encode_filter(options, i, pan=None))
                 tokens = {
-                    "__LN_I_0__": "I", "__LN_TP_0__": "TP",
-                    "__LN_LRA_0__": "LRA", "__LN_TH_0__": "TH",
-                    "__LN_OFF_0__": "OFF",
+                    f"__LN_I_{i}__": "I", f"__LN_TP_{i}__": "TP",
+                    f"__LN_LRA_{i}__": "LRA", f"__LN_TH_{i}__": "TH",
+                    f"__LN_OFF_{i}__": "OFF",
                 }
-                filt = ("loudnorm=I=-16:TP=-1.5:LRA=11"
-                        ":measured_I=__LN_I_0__:measured_TP=__LN_TP_0__"
-                        ":measured_LRA=__LN_LRA_0__"
-                        ":measured_thresh=__LN_TH_0__"
-                        ":offset=__LN_OFF_0__:linear=true:print_format=summary")
-                cmd += ["-af", filt]
+                measure_filter = _loudnorm_measure_filter(options)
+                if pan:
+                    measure_filter = pan + "," + measure_filter
                 measures.append(Measure(
-                    cmd=[ffmpeg, "-hide_banner"] + input_args(source_plan) + [
-                         "-map", f"{source_plan.audio_index}:a:{row.input_index}",
-                         "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:"
-                                "print_format=json",
-                         "-f", "null", "-"],
+                    cmd=[ffmpeg, "-nostdin", "-hide_banner"] +
+                    input_args(source_plan, trim_input_args(options)) + [
+                        "-map", f"{source_plan.audio_index}:a:{row.input_index}",
+                        "-vn", "-sn",
+                        "-af", measure_filter,
+                        "-f", "null", "-"],
                     tokens=tokens))
-        cmd += ["-f", fmt, "-threads", "0", "-y", aout]
+            if filters:
+                cmd += ["-af", ",".join(filters)]
+        cmd += ["-f", fmt, "-threads", "0", aout]
         jobs.append(EncodeJob(f"Audio {i} -> {Path(aout).name}", cmd,
-                              probe.duration, measures=measures,
+                              duration, measures=measures,
                               is_video=False))
 
     # --- subtitle elementary streams ---
@@ -1456,15 +2487,17 @@ def build_elementary_jobs(options: EncodeOptions, probe: ProbeInfo,
         elif codec == "hdmv_pgs_subtitle":
             fmt, ext, sargs = "sup", ".sup", ["-c:s", "copy"]
         else:
-            log(f"[info] subtitle {i}: cannot extract codec '{codec}'; skipping")
+            log(f"[warning] subtitle {i}: cannot extract codec "
+                f"'{codec or 'unknown'}'; skipping track")
             continue
         sout = os.path.join(base_dir, f"{stem}_sub{i}{ext}")
-        cmd = [ffmpeg, "-y", "-progress", "pipe:1", "-nostats"]
-        cmd += input_args(source_plan) + [
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-y", "-progress",
+               "pipe:1", "-nostats"]
+        cmd += input_args(source_plan, trim_input_args(options)) + [
                "-map", f"{source_plan.subtitle_index}:s:{s.input_index}",
-               "-vn", "-an"] + sargs + ["-f", fmt, "-y", sout]
+               "-vn", "-an"] + sargs + ["-f", fmt, sout]
         jobs.append(EncodeJob(f"Subtitle {i} -> {Path(sout).name}", cmd,
-                              is_video=False))
+                              duration, is_video=False))
     return jobs
 
 
@@ -1485,8 +2518,9 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
     input_plan = build_input_plan(options, probe)
     script_cleanup = ([input_plan.generated_script]
                       if input_plan.generated_script and
-                      (not options.avisynth.keep_generated_script or
+                      (not options.avisynth.keep_generated_script and
                        not options.keep_generated_files) else [])
+    duration = effective_duration(probe, options)
 
     # --- Remux (copy all streams) ---
     if options.mode == "Remux (copy all)":
@@ -1494,14 +2528,18 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
             log("[warning] Remux is not compatible with AviSynth processing; "
                 "choose an encoding mode instead.")
             return []
-        out_is_mp4 = Path(options.outputfile).suffix.lower() == ".mp4"
-        cmd = [ffmpeg, "-y", "-progress", "pipe:1", "-nostats",
-               ] + input_args(input_plan) + ["-map", "0", "-c", "copy"]
+        out_is_mp4 = _is_mp4_family_output(options.outputfile)
+        cmd = ([ffmpeg, "-nostdin", "-hide_banner", "-y", "-progress",
+                "pipe:1", "-nostats"] +
+               input_args(input_plan, trim_input_args(options)) +
+               ["-map", "0", "-c", "copy"])
         if out_is_mp4:
             cmd += ["-movflags", "+faststart"]
-        cmd += ["-y", options.outputfile]
+        temp_output = atomic_output_path(options.outputfile)
+        cmd += [temp_output]
         return [EncodeJob(f"Remux -> {Path(options.outputfile).name}",
-                          cmd, probe.duration)]
+                          cmd, duration, final_output=options.outputfile,
+                          temp_output=temp_output)]
 
     # --- Audio only ---
     if options.mode == "Audio only":
@@ -1510,36 +2548,42 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
             output_dir=None,
             cleanup_outputs=False)
         aargs, filter_complex, measures, audio_maps = build_audio_plan(
-            options, probe, binaries, input_plan, external_files)
+            options, probe, binaries, input_plan, external_files, log)
         extra_inputs = [path for _, path in external_files]
-        cmd = [ffmpeg, "-y", "-progress", "pipe:1", "-nostats",
-               ] + input_args(input_plan)
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-y", "-progress",
+               "pipe:1", "-nostats"]
+        cmd += input_args(input_plan, trim_input_args(options))
         for path in extra_inputs:
             cmd += ["-i", path]
         cmd += ["-vn"]
-        if options.trim_start:
-            cmd += ["-ss", options.trim_start]
-        if options.trim_end:
-            cmd += ["-to", options.trim_end]
         if filter_complex:
             cmd += ["-filter_complex", ";".join(filter_complex)]
         cmd += aargs
         cmd += audio_maps
         cmd += ["-sn"]
         cmd += build_language_metadata(options, probe)
-        cmd += ["-y", options.outputfile]
+        if options.keep_metadata:
+            cmd += ["-map_metadata", "0"]
+        else:
+            cmd += ["-map_metadata", "-1"]
+        if options.keep_chapters:
+            cmd += ["-map_chapters", "0"]
+        else:
+            cmd += ["-map_chapters", "-1"]
+        temp_output = atomic_output_path(options.outputfile)
+        cmd += [temp_output]
         cleanup = script_cleanup + ([] if options.keep_generated_files
                                     else extra_inputs)
-        if cleanup and not options.keep_generated_files:
-            cleanup.append(generated_files_dir(options))
-        return external_jobs + [EncodeJob(f"Audio -> {Path(options.outputfile).name}",
-                          cmd, probe.duration, measures=measures,
-                          cleanup=cleanup, is_video=False)]
+        return external_jobs + [EncodeJob(
+            f"Audio -> {Path(options.outputfile).name}",
+            cmd, duration, measures=measures,
+            cleanup=cleanup, is_video=False,
+            final_output=options.outputfile, temp_output=temp_output)]
 
     family0 = options.preset.get("family", "x264")
     family = effective_family(options, probe)
     mode = options.mode
-    rawargs = options.preset.get("rawargs", [])
+    rawargs = _parse_rawargs(options.preset.get("rawargs"))
     if "-crf" in rawargs or "-qscale:v" in rawargs:
         mode = "Quality (CRF)"
     if "rawargs" in options.preset and not family_supports_bitrate(family) and \
@@ -1549,20 +2593,26 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
     hw = effective_hw(options, probe)
     bitrate = options.bitrate
 
-    if hw and hdr_active(options, probe):
-        log("[info] HDR is not supported with hardware encoders: using software x265")
-    if hw and family in ("x264", "x265") and mode == "2-pass bitrate":
+    if options.hw and hdr_active(options, probe) and hw is None:
+        log(f"[warning] HDR is not supported with hardware encoder "
+            f"'{options.hw}' for {family}; using software {CODECS[family]}")
+    if hw and mode == "2-pass bitrate":
         mode = "1-pass bitrate"
         log("[info] hardware encoders: 2-pass not supported, using 1-pass")
     if hdr_active(options, probe) and family != family0:
-        log(f"[info] HDR requires 10-bit: switched encoder to {CODECS[family]}")
+        log(f"[warning] HDR requires a 10-bit capable family; switched "
+            f"encoder from {family0} to {CODECS.get(family, family)}")
 
     dovi = plan_dovi(options, probe, binaries, log)
+    if dovi.get("note"):
+        log(f"[info] HDR: {dovi['note']}")
     hdr = hdr_parts(options, probe, family, bitrate, dovi["x265_params"])
     if hdr.get("note"):
         log(f"[info] HDR: {hdr['note']}")
+    if hdr.get("force"):
+        log(f"[warning] HDR: forcing family {hdr['force']}")
 
-    burn_filter = build_burn_filter(options, probe)
+    burn_filter = build_burn_filter(options, probe, input_plan)
     if burn_filter is None and any(s.enabled and s.burn for s in options.subs):
         log("[info] burn-in of bitmap subtitles is not supported; "
             "select a text subtitle track")
@@ -1575,12 +2625,20 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
         options, probe, input_plan, binaries,
         output_dir=None, cleanup_outputs=False)
     aargs, filter_complex, measures, audio_maps = build_audio_plan(
-        options, probe, binaries, input_plan, external_files)
+        options, probe, binaries, input_plan, external_files, log)
     extra_inputs = [path for _, path in external_files]
-    out_is_mp4 = Path(options.outputfile).suffix.lower() == ".mp4"
-    passlog = (os.path.join(generated_files_dir(options, create=True),
-                            "autoffmpeg2pass")
-               if mode == "2-pass bitrate" else None)
+    out_is_mp4 = _is_mp4_family_output(options.outputfile)
+    actual_two_pass = (mode == "2-pass bitrate" and
+                       two_pass_supported(options, family) and not hw)
+    if mode == "2-pass bitrate" and not actual_two_pass:
+        if not two_pass_supported(options, family):
+            log(f"[info] {family} encoder does not support 2-pass; using "
+                "1-pass bitrate")
+        elif hw:
+            log(f"[info] hardware encoder ({hw}) uses single-pass multipass "
+                "encoding instead of 2-pass")
+    passlog = (_unique_passlog(generated_files_dir(options, create=True))
+               if actual_two_pass else None)
     video_maps, sub_maps, sub_args = build_stream_args(
         options, probe, out_is_mp4, input_plan)
     maps = video_maps + audio_maps + sub_maps
@@ -1597,25 +2655,55 @@ def _build_direct_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
     if not options.keep_generated_files:
         cleanup += extra_inputs
     if passlog and not options.keep_generated_files:
-        cleanup += [passlog + "-0.log", passlog + "-0.log.mbtree"]
-    if cleanup and not options.keep_generated_files:
-        cleanup.append(generated_files_dir(options))
+        cleanup += _passlog_cleanup(passlog)
 
-    if mode == "2-pass bitrate":
-        p1 = base(build_video_args(options, probe, 1, log), ["-an"])
+    if actual_two_pass:
+        p1_core = _video_core(
+            options, probe, binaries, family, hw, vf, passlog, hdr,
+            build_video_args(options, probe, 1, log), input_plan)
+        p1 = p1_core + [
+            "-map", f"{input_plan.video_index}:V:0",
+            "-an", "-sn", "-dn", "-f", "null", os.devnull]
         p2 = base(build_video_args(options, probe, 2, log), aargs)
         jobs.append(EncodeJob(
-            f"Pass 1 -> {Path(options.outputfile).name}", p1, probe.duration,
+            f"Pass 1 -> {Path(options.outputfile).name}", p1, duration,
             cleanup=[]))
         jobs.append(EncodeJob(
-            f"Pass 2 -> {Path(options.outputfile).name}", p2, probe.duration,
-            measures=measures, cleanup=cleanup))
+            f"Pass 2 -> {Path(options.outputfile).name}", p2, duration,
+            measures=measures, cleanup=cleanup,
+            final_output=options.outputfile,
+            temp_output=atomic_output_path(options.outputfile)))
     else:
         jobs.append(EncodeJob(
             f"Encode -> {Path(options.outputfile).name}",
             base(build_video_args(options, probe, 0, log), aargs),
-            probe.duration, measures=measures, cleanup=cleanup))
+            duration, measures=measures, cleanup=cleanup,
+            final_output=options.outputfile,
+            temp_output=atomic_output_path(options.outputfile)))
     return jobs
+
+
+def _track_metadata(src: dict) -> dict:
+    """Extract disposition/name/delay metadata from a probe track dict."""
+    src = src or {}
+    disp = src.get("disposition") or {}
+    tags = src.get("tags") or {}
+    out = {}
+    default = src.get("default", disp.get("default", False))
+    forced = src.get("forced", disp.get("forced", False))
+    out["default"] = bool(default)
+    out["forced"] = bool(forced)
+    delay = src.get("delay_ms", src.get("delay", 0))
+    try:
+        delay_val = int(delay or 0)
+    except (TypeError, ValueError):
+        delay_val = 0
+    if delay_val:
+        out["delay_ms"] = delay_val
+    title = (src.get("title") or tags.get("title") or tags.get("TITLE") or "")
+    if title:
+        out["title"] = str(title)
+    return out
 
 
 def elementary_track_details(options: EncodeOptions, probe: ProbeInfo) -> List[dict]:
@@ -1623,11 +2711,17 @@ def elementary_track_details(options: EncodeOptions, probe: ProbeInfo) -> List[d
     base_dir = generated_files_dir(options)
     stem = Path(options.outputfile or options.inputfile).stem
     family = effective_family(options, probe)
+    video_family = family
+    ext_encoder = (getattr(options, "external_video_encoder", "") or "").lower()
+    if ext_encoder in ("x264", "x265") and options.mode not in (
+            "Copy video", "Remux (copy all)"):
+        video_family = ext_encoder
     tracks = []
-    if probe.has_video and family != "copy" and options.mode != "Copy video":
-        _fmt, ext = VIDEO_RAW_FORMATS.get(family, ("matroska", ".mkv"))
-        tracks.append({"path": os.path.join(base_dir, f"{stem}_video{ext}"),
-                       "kind": "video"})
+    if probe.has_video and video_family != "copy" and options.mode != "Copy video":
+        _fmt, ext = VIDEO_RAW_FORMATS.get(video_family, ("matroska", ".mkv"))
+        track = {"path": os.path.join(base_dir, f"{stem}_video{ext}"),
+                 "kind": "video"}
+        tracks.append(track)
     selected = [row for row in options.audio if row.enabled]
     for output_index, row in enumerate(selected):
         tool = (row.encoder or "ffmpeg").lower()
@@ -1645,9 +2739,11 @@ def elementary_track_details(options: EncodeOptions, probe: ProbeInfo) -> List[d
                 name = f"{stem}.autoffmpeg_audio{output_index}{ext}"
             else:
                 name = f"{stem}_audio{output_index}{ext}"
-            tracks.append({"path": os.path.join(base_dir, name),
-                           "kind": "audio",
-                           "language": selection_language(row, src)})
+            track = {"path": os.path.join(base_dir, name),
+                     "kind": "audio",
+                     "language": selection_language(row, src)}
+            track.update(_track_metadata(src))
+            tracks.append(track)
     for output_index, row in enumerate([s for s in options.subs if s.enabled]):
         if row.burn:
             continue
@@ -1660,10 +2756,12 @@ def elementary_track_details(options: EncodeOptions, probe: ProbeInfo) -> List[d
             ext = ".sup"
         else:
             continue
-        tracks.append({"path": os.path.join(base_dir,
-                                             f"{stem}_sub{output_index}{ext}"),
-                       "kind": "subtitle",
-                       "language": selection_language(row, src)})
+        track = {"path": os.path.join(base_dir,
+                                      f"{stem}_sub{output_index}{ext}"),
+                 "kind": "subtitle",
+                 "language": selection_language(row, src)}
+        track.update(_track_metadata(src))
+        tracks.append(track)
     return tracks
 
 
@@ -1695,34 +2793,56 @@ def build_external_video_jobs(options: EncodeOptions, probe: ProbeInfo,
     input_plan = build_input_plan(options, probe)
     family = effective_family(options, probe)
     hdr = hdr_parts(options, probe, family, options.bitrate)
-    decoder = [ffmpeg, "-hide_banner", "-loglevel", "error"]
-    decoder += input_args(input_plan)
-    if options.trim_start:
-        decoder += ["-ss", options.trim_start]
-    if options.trim_end:
-        decoder += ["-to", options.trim_end]
-    decoder += ["-map", f"{input_plan.video_index}:v:0"]
+    if hdr.get("note"):
+        log(f"[info] HDR: {hdr['note']}")
+    decoder = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error"]
+    decoder += hwaccel_input_args(options)
+    decoder += input_args(input_plan, trim_input_args(options))
+    decoder += ["-map", f"{input_plan.video_index}:V:0"]
     video_filters = build_filter_args(options, probe) + hdr["vf"]
+    burn = build_burn_filter(options, probe, input_plan)
+    if burn:
+        video_filters.append(burn)
     if video_filters:
         decoder += ["-vf", ",".join(video_filters)]
     if options.framerate != "automatic":
         decoder += ["-r", options.framerate]
     if options.vframes:
         decoder += ["-frames:v", options.vframes]
-    decoder += ["-pix_fmt", hdr["pix"] or "yuv420p",
-                "-f", "yuv4mpegpipe", "-"]
+    pix = hdr["pix"]
+    if not pix:
+        if "10" in str(getattr(probe, "pix_fmt", "") or ""):
+            pix = _hdr_pix_fmt(probe)
+        else:
+            pix = "yuv420p"
+    # The bundled/typical x264 CLI builds are 8-bit only; y4m high bit-depth
+    # would make them fail with a cryptic sequence header error.  x265 accepts
+    # high bit-depth y4m when FFmpeg is told -strict -1.
+    if encoder == "x264":
+        pix = "yuv420p"
+    strict_args = [] if pix in ("yuv420p", "yuv422p", "yuv444p") and "10" not in pix and "12" not in pix \
+        else ["-strict", "-1"]
+    decoder += ["-pix_fmt", pix] + strict_args + ["-f", "yuv4mpegpipe", "-"]
 
     generated = generated_files_dir(options, create=True)
     stem = Path(options.outputfile or options.inputfile).stem
     extension = ".h264" if encoder == "x264" else ".hevc"
     video_path = os.path.join(generated, f"{stem}_video{extension}")
-    passlog = os.path.join(generated, "autoffmpeg2pass")
+    passlog = _unique_passlog(generated)
+    x265_cli_extra = []
+    if encoder == "x265":
+        for idx, item in enumerate(hdr.get("opts") or []):
+            if item == "-x265-params" and idx + 1 < len(hdr["opts"]):
+                x265_cli_extra += _external_param_args(hdr["opts"][idx + 1])
+    duration = effective_duration(probe, options)
     video_jobs = []
     for passno in passnos:
         encoder_args = build_external_video_args(
             options, probe, encoder, passno=passno, log=log)
         if encoder_args is None:
             return None
+        if x265_cli_extra:
+            encoder_args = encoder_args + x265_cli_extra
         if encoder == "x264":
             encode_cmd = [binary, "--demuxer", "y4m"]
         else:
@@ -1733,8 +2853,12 @@ def build_external_video_jobs(options: EncodeOptions, probe: ProbeInfo,
         encode_cmd += encoder_args + ["--output", output, "-"]
         label = (f"Video pass {passno} -> {Path(video_path).name} ({encoder})"
                  if passno else f"Video -> {Path(video_path).name} ({encoder})")
+        job_cleanup = []
+        if passno == 2 and not options.keep_generated_files:
+            job_cleanup = _passlog_cleanup(passlog)
         video_jobs.append(EncodeJob(
-            label, encode_cmd, probe.duration, is_video=True,
+            label, encode_cmd, duration, is_video=True,
+            cleanup=job_cleanup,
             pipeline=[decoder, encode_cmd]))
 
     # Reuse the existing per-track elementary builders for audio/subtitles,
@@ -1754,20 +2878,27 @@ def build_external_video_jobs(options: EncodeOptions, probe: ProbeInfo,
               if track["path"] in produced]
     if not tracks:
         return jobs
+    temp_output = atomic_output_path(options.outputfile)
     if (Path(options.outputfile).suffix.lower() == ".mkv" and binaries and
             binaries.has("mkvmerge")):
-        mux_cmd = build_mkvmerge_command(tracks, options.outputfile,
-                                         binaries.mkvmerge)
+        mux_cmd = build_mkvmerge_command(
+            tracks, temp_output, binaries.mkvmerge,
+            chapters=(source_path(options) if options.keep_chapters else None),
+            attachments=getattr(probe, "attachments", None),
+            options=options)
         tool = "mkvmerge"
     else:
         mux_cmd = build_ffmpeg_mux_command(
-            tracks, options.outputfile, binaries.ffmpeg if binaries else "ffmpeg")
+            tracks, temp_output,
+            binaries.ffmpeg if binaries else "ffmpeg",
+            options=options)
         tool = "ffmpeg"
     cleanup = ([] if options.keep_generated_files else
-               [track["path"] for track in tracks] + [generated])
+               [track["path"] for track in tracks])
     jobs.append(EncodeJob(
         f"Mux -> {Path(options.outputfile).name} ({tool})", mux_cmd,
-        probe.duration, cleanup=cleanup, is_video=False))
+        duration, cleanup=cleanup, is_video=False,
+        final_output=options.outputfile, temp_output=temp_output))
     return jobs
 
 
@@ -1789,20 +2920,26 @@ def build_mkv_encode_jobs(options: EncodeOptions, probe: ProbeInfo,
               if track["path"] in produced]
     if not tracks:
         return raw_jobs
+    chapters = source_path(options) if options.keep_chapters else None
+    attachments = getattr(probe, "attachments", None)
+    temp_output = atomic_output_path(options.outputfile)
     if binaries and binaries.has("mkvmerge"):
-        cmd = build_mkvmerge_command(tracks, options.outputfile,
-                                     binaries.mkvmerge)
+        cmd = build_mkvmerge_command(
+            tracks, temp_output, binaries.mkvmerge,
+            chapters=chapters, attachments=attachments, options=options)
         tool = "mkvmerge"
     else:
-        cmd = build_ffmpeg_mux_command(tracks, options.outputfile,
-                                       binaries.ffmpeg if binaries else "ffmpeg")
+        cmd = build_ffmpeg_mux_command(
+            tracks, temp_output,
+            binaries.ffmpeg if binaries else "ffmpeg", options=options)
         tool = "ffmpeg"
     cleanup = ([] if options.keep_generated_files else
-               [track["path"] for track in tracks] +
-               [generated_files_dir(options)])
+               [track["path"] for track in tracks])
     raw_jobs.append(EncodeJob(
         f"Mux -> {Path(options.outputfile).name} ({tool})", cmd,
-        probe.duration, cleanup=cleanup, is_video=False))
+        effective_duration(probe, options), cleanup=cleanup,
+        is_video=False, final_output=options.outputfile,
+        temp_output=temp_output))
     return raw_jobs
 
 
@@ -1820,7 +2957,8 @@ def build_jobs(options: EncodeOptions, probe: ProbeInfo, binaries=None,
     if (Path(options.outputfile).suffix.lower() == ".mkv" and
             options.mode not in ("Remux (copy all)", "Audio only",
                                  "Copy video") and
-            effective_family(options, probe) != "copy" and not options.nomux):
+            effective_family(options, probe) != "copy" and not options.nomux
+            and not options.batch):
         return build_mkv_encode_jobs(options, probe, binaries,
                                      available_encoders, log)
     return _build_direct_jobs(options, probe, binaries, available_encoders, log)
@@ -1942,7 +3080,7 @@ def round_by(base, factor):
 
 def cropdetect_command(ffmpeg, inputfile, duration, frames=120, limit=24):
     skip = (min(3.0, max(0.0, duration * 0.2)) if duration > 0 else 2.0)
-    cmd = [ffmpeg]
+    cmd = [ffmpeg, "-nostdin", "-hide_banner"]
     if skip > 0:
         cmd += ["-ss", f"{skip:.2f}"]
     cmd += ["-i", inputfile, "-vf", f"cropdetect=limit={limit}:round=2",
@@ -1951,15 +3089,258 @@ def cropdetect_command(ffmpeg, inputfile, duration, frames=120, limit=24):
 
 
 def parse_cropdetect(raw: str):
-    matches = re.findall(r"crop=(-?\d+):(-?\d+):(-?\d+):(-?\d+)", raw)
-    return tuple(map(int, matches[-1])) if matches else None
+    matches = re.findall(r"crop=(-?\d+):(-?\d+):(-?\d+):(-?\d+)",
+                         str(raw or ""))
+    for match in reversed(matches):
+        values = tuple(map(int, match))
+        if values[0] > 0 and values[1] > 0:
+            return values
+    return None
 
 
-def extract_frames_command(ffmpeg, inputfile, outdir, count=6):
+def extract_frames_command(ffmpeg, inputfile, outdir, count=6, duration=0.0):
     stem = Path(inputfile).stem
-    return [ffmpeg, "-y", "-i", inputfile,
-            "-vf", f"fps=1/{max(1, count)}",
+    count = max(1, int(count or 1))
+    if duration and float(duration) > 0:
+        fps = count / float(duration)
+        fps_arg = f"{fps:.6f}".rstrip("0").rstrip(".")
+        vf = f"fps={fps_arg}"
+    else:
+        vf = f"fps=1/{count}"
+    return [ffmpeg, "-nostdin", "-hide_banner", "-y", "-i", inputfile,
+            "-vf", vf, "-frames:v", str(count),
             os.path.join(outdir, f"{stem}_thumb_%02d.jpg")]
+
+
+def quality_metric_name(value) -> str:
+    """Normalize a quality-metric name (ssim/psnr/vmaf) or return ''."""
+    name = str(value or "").strip().lower()
+    if not name or name in ("none", "off", "false", "0"):
+        return ""
+    aliases = {"libvmaf": "vmaf"}
+    name = aliases.get(name, name)
+    return name if name in QUALITY_METRIC_FILTERS else ""
+
+
+def _iter_json_objects(text: str):
+    decoder = json.JSONDecoder()
+    index = 0
+    while True:
+        start = text.find("{", index)
+        if start < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except (ValueError, json.JSONDecodeError):
+            index = start + 1
+            continue
+        yield obj
+        index = end if end > start else start + 1
+
+
+def _finite_float(value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def parse_quality_metrics(raw: str) -> dict:
+    """Extract SSIM/PSNR/VMAF values from FFmpeg/quality filter output."""
+    out = {}
+    if not isinstance(raw, str) or not raw:
+        return out
+
+    ssim_values = []
+    for match in re.finditer(
+            r"\bSSIM\b[^\n]*?\bAll:\s*([0-9]+(?:\.[0-9]+)?)",
+            raw, re.IGNORECASE):
+        value = _finite_float(match.group(1))
+        if value is not None:
+            ssim_values.append(value)
+    if ssim_values:
+        out["ssim"] = ssim_values[-1]
+
+    psnr_values = []
+    for match in re.finditer(
+            r"\bPSNR\b[^\n]*?\baverage:\s*([0-9]+(?:\.[0-9]+)?)",
+            raw, re.IGNORECASE):
+        value = _finite_float(match.group(1))
+        if value is not None:
+            psnr_values.append(value)
+    if psnr_values:
+        out["psnr"] = psnr_values[-1]
+
+    vmaf_values = []
+    for obj in _iter_json_objects(raw):
+        if not isinstance(obj, dict):
+            continue
+        pooled = obj.get("pooled_metrics")
+        if isinstance(pooled, dict):
+            vmaf = pooled.get("vmaf")
+            if isinstance(vmaf, dict):
+                value = _finite_float(vmaf.get("mean"))
+                if value is not None:
+                    vmaf_values.append(value)
+    if vmaf_values:
+        out["vmaf"] = vmaf_values[-1]
+    else:
+        scores = []
+        for match in re.finditer(
+                r"\bVMAF\s+score:\s*([0-9]+(?:\.[0-9]+)?)",
+                raw, re.IGNORECASE):
+            value = _finite_float(match.group(1))
+            if value is not None:
+                scores.append(value)
+        if scores:
+            out["vmaf"] = scores[-1]
+    return out
+
+
+def build_quality_measure_command(ffmpeg, reference, distorted,
+                                  metrics=("ssim", "psnr"),
+                                  log_path: Optional[str] = None,
+                                  reference_args=None, distorted_args=None,
+                                  extra_reference_args=None,
+                                  extra_distorted_args=None,
+                                  auto_scale: bool = False) -> List[str]:
+    """Build a pure FFmpeg quality-measurement command (SSIM/PSNR/VMAF)."""
+    if isinstance(metrics, str):
+        raw_metrics = [part for part in re.split(r"[,;\s]+", metrics)
+                       if part]
+    else:
+        raw_metrics = list(metrics or ())
+    filters = []
+    for metric in raw_metrics:
+        name = quality_metric_name(metric)
+        if not name:
+            continue
+        filter_name = QUALITY_METRIC_FILTERS[name]
+        if name == "vmaf":
+            opts = "log_fmt=json"
+            if log_path:
+                opts += f":log_path={escape_filter_arg(log_path)}"
+            filters.append(f"[0:v][1:v]{filter_name}={opts}")
+        else:
+            if log_path:
+                filters.append(
+                    f"[0:v][1:v]{filter_name}="
+                    f"stats_file={escape_filter_arg(log_path)}")
+            else:
+                filters.append(f"[0:v][1:v]{filter_name}")
+    if not filters:
+        filters = ["[0:v][1:v]ssim"]
+    if auto_scale and len(filters) == 1 and filters[0].startswith("[0:v][1:v]"):
+        # Scale the distorted stream to the reference geometry so a resized
+        # output can still be compared with the original source.
+        tail = filters[0][len("[0:v][1:v]"):]
+        filters = [f"[1:v][0:v]scale2ref[d][r];[r][d]{tail}"]
+    ref_pre = list(reference_args or []) + list(extra_reference_args or [])
+    dist_pre = list(distorted_args or []) + list(extra_distorted_args or [])
+    cmd = [ffmpeg, "-nostdin", "-hide_banner"]
+    cmd += ref_pre + ["-i", reference]
+    cmd += dist_pre + ["-i", distorted]
+    cmd += ["-filter_complex", ";".join(filters),
+            "-an", "-sn", "-f", "null", "-"]
+    return cmd
+
+
+build_measure_quality_command = build_quality_measure_command
+
+
+def adaptive_crf_bounds(family) -> tuple:
+    """Return the valid CRF range for an encoder family."""
+    fam = str(family or "").strip().lower()
+    if fam not in ("x264", "x265", "vp9", "av1", "x266"):
+        fam = detect_family(fam)
+    if fam in ("vp9", "av1", "x266"):
+        return (0, 63)
+    return (0, 51)
+
+
+def next_adaptive_crf(low, high) -> int:
+    """Return the midpoint CRF for binary search (low when converged)."""
+    try:
+        low_v, high_v = int(low), int(high)
+    except (TypeError, ValueError):
+        return 0
+    if low_v >= high_v:
+        return low_v
+    return (low_v + high_v) // 2
+
+
+def choose_adaptive_crf(samples: dict, target: float,
+                        family: str = "x264") -> int:
+    """Pick the highest CRF whose quality meets target, else best effort."""
+    clean = {}
+    for crf, score in (samples or {}).items():
+        try:
+            crf_val = int(crf)
+        except (TypeError, ValueError):
+            continue
+        score_val = _finite_float(score)
+        if score_val is None:
+            continue
+        clean[crf_val] = score_val
+    if not clean:
+        low, high = adaptive_crf_bounds(family)
+        return next_adaptive_crf(low, high)
+    try:
+        target_val = float(target)
+    except (TypeError, ValueError):
+        target_val = 0.0
+    passing = [crf for crf, score in clean.items() if score >= target_val]
+    if passing:
+        return max(passing)
+    best_score = max(clean.values())
+    return min(crf for crf, score in clean.items() if score == best_score)
+
+
+def build_adaptive_crf_probe_command(ffmpeg, input_path, crf,
+                                     family="x264", preset="medium",
+                                     sample_duration=4.0, trim_start="",
+                                     extra_input_args=None, output_path=None,
+                                     hwaccel="") -> List[str]:
+    """Build a short encode probe for adaptive CRF search.
+
+    When ``output_path`` is None the probe uses ``-f null -`` (fast analysis
+    only, not suitable as a reference for VMAF).  Callers that measure VMAF
+    should pass a real ``output_path``.
+    """
+    fam = str(family or "").strip().lower()
+    if fam not in ("x264", "x265", "vp9", "av1", "x266"):
+        fam = detect_family(fam)
+    encoders = {
+        "x264": "libx264", "x265": "libx265", "vp9": "libvpx-vp9",
+        "av1": "libsvtav1", "x266": "libvvenc",
+    }
+    encoder = encoders.get(fam, "libx264")
+    cmd = [ffmpeg, "-nostdin", "-hide_banner"]
+    cmd += _hwaccel_args_for_mode(hwaccel)
+    if trim_start:
+        cmd += ["-ss", str(trim_start)]
+    if sample_duration is not None:
+        try:
+            duration = float(sample_duration)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration > 0:
+            cmd += ["-t", str(sample_duration)]
+    cmd += list(extra_input_args or [])
+    cmd += ["-i", str(input_path)]
+    cmd += ["-c:v", encoder]
+    if fam in ("x264", "x265"):
+        cmd += ["-preset", str(preset or "medium")]
+    cmd += ["-crf", str(crf)]
+    if fam == "vp9":
+        cmd += ["-b:v", "0"]
+    cmd += ["-an", "-sn", "-pix_fmt", "yuv420p"]
+    if output_path:
+        cmd += ["-y", str(output_path)]
+    else:
+        cmd += ["-f", "null", "-"]
+    return cmd
 
 
 # --------------------------------------------------------------------------- #
@@ -1967,16 +3348,33 @@ def extract_frames_command(ffmpeg, inputfile, outdir, count=6):
 # --------------------------------------------------------------------------- #
 
 
-def build_mkvmerge_command(tracks, output, binary="mkvmerge") -> List[str]:
+def _attachment_path(attachment) -> str:
+    if isinstance(attachment, dict):
+        return str(attachment.get("path") or attachment.get("filename") or "")
+    return str(attachment or "")
+
+
+def build_mkvmerge_command(tracks, output, binary="mkvmerge",
+                           chapters=None, attachments=None,
+                           options: Optional["EncodeOptions"] = None) -> List[str]:
     """Build an `mkvmerge` command from a list of track dicts.
 
-    Each track dict: {path, kind, language, forced, default, delay_ms}.
+    Each track dict: {path, kind, language, forced, default, delay_ms, title}.
     """
     cmd = [binary, "-o", output]
-    for t in tracks:
+    if chapters:
+        cmd += ["--chapters", str(chapters)]
+    for attachment in attachments or []:
+        path = _attachment_path(attachment)
+        if path:
+            cmd += ["--attach-file", path]
+    for i, t in enumerate(tracks):
         opts = []
         if t.get("language"):
             opts += ["--language", f"0:{t['language']}"]
+        title = t.get("title") or t.get("name")
+        if title:
+            opts += ["--track-name", f"0:{title}"]
         if t.get("default"):
             opts += ["--default-track", "0:yes"]
         if t.get("forced"):
@@ -1987,9 +3385,10 @@ def build_mkvmerge_command(tracks, output, binary="mkvmerge") -> List[str]:
     return cmd
 
 
-def build_ffmpeg_mux_command(tracks, output, binary="ffmpeg") -> List[str]:
+def build_ffmpeg_mux_command(tracks, output, binary="ffmpeg",
+                             options: Optional["EncodeOptions"] = None) -> List[str]:
     """Build an `ffmpeg -c copy` mux command from a list of track dicts."""
-    cmd = [binary, "-y", "-hide_banner"]
+    cmd = [binary, "-nostdin", "-hide_banner", "-y"]
     for t in tracks:
         delay = t.get("delay_ms")
         if delay:
@@ -2000,6 +3399,9 @@ def build_ffmpeg_mux_command(tracks, output, binary="ffmpeg") -> List[str]:
     for i, t in enumerate(tracks):
         if t.get("language"):
             cmd += [f"-metadata:s:{i}", f"language={t['language']}"]
+        title = t.get("title") or t.get("name")
+        if title:
+            cmd += [f"-metadata:s:{i}", f"title={title}"]
         disp = []
         if t.get("default"):
             disp.append("default")
@@ -2007,7 +3409,14 @@ def build_ffmpeg_mux_command(tracks, output, binary="ffmpeg") -> List[str]:
             disp.append("forced")
         if disp:
             cmd += [f"-disposition:{i}", "+".join(disp)]
-    cmd += ["-c", "copy", "-y", output]
+    if options is not None:
+        if getattr(options, "keep_metadata", False):
+            cmd += ["-map_metadata", "0"]
+        if getattr(options, "keep_chapters", False):
+            cmd += ["-map_chapters", "0"]
+    if _is_mp4_family_output(output):
+        cmd += ["-movflags", "+faststart"]
+    cmd += ["-c", "copy", output]
     return cmd
 
 
@@ -2018,27 +3427,74 @@ def build_ffmpeg_mux_command(tracks, output, binary="ffmpeg") -> List[str]:
 
 def job_to_dict(job: EncodeJob) -> dict:
     return {
-        "schema": 2,
+        "schema": 3,
         "label": job.label,
         "cmd": list(job.cmd),
         "duration": job.duration,
-        "measures": [{"cmd": list(m.cmd), "tokens": dict(m.tokens)}
+        "measures": [{"cmd": list(m.cmd), "tokens": dict(m.tokens),
+                      "fallback_cmd": list(getattr(m, "fallback_cmd", []) or [])}
                      for m in job.measures],
         "cleanup": list(job.cleanup),
         "is_video": job.is_video,
         "pipeline": [list(cmd) for cmd in job.pipeline],
+        "stop_on_failure": bool(getattr(job, "stop_on_failure", True)),
+        "final_output": str(getattr(job, "final_output", "") or ""),
+        "temp_output": str(getattr(job, "temp_output", "") or ""),
     }
 
 
+def _string_list(value) -> List[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(item) for item in value if isinstance(item, (str, int, float))]
+
+
+def _pipeline_list(value) -> List[List[str]]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    out = []
+    for command in value:
+        if isinstance(command, (list, tuple)):
+            out.append(_string_list(command))
+    return out
+
+
+def _parse_duration(value) -> float:
+    try:
+        result = float(value or 0.0)
+        return result if math.isfinite(result) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def job_from_dict(data: dict) -> EncodeJob:
+    if not isinstance(data, dict):
+        data = {}
+    measures = []
+    raw_measures = data.get("measures", [])
+    if isinstance(raw_measures, (list, tuple)):
+        for item in raw_measures:
+            if not isinstance(item, dict):
+                continue
+            tokens = item.get("tokens", {})
+            if not isinstance(tokens, dict):
+                tokens = {}
+            measures.append(Measure(
+                cmd=_string_list(item.get("cmd", [])),
+                tokens={str(k): str(v) for k, v in tokens.items()},
+                fallback_cmd=_string_list(item.get("fallback_cmd", []))))
+    stop_on_failure = data.get("stop_on_failure", True)
+    if not isinstance(stop_on_failure, bool):
+        stop_on_failure = bool(stop_on_failure)
     return EncodeJob(
-        label=data.get("label", "Encode"),
-        cmd=list(data.get("cmd", [])),
-        duration=float(data.get("duration", 0.0) or 0.0),
-        measures=[Measure(cmd=list(m.get("cmd", [])),
-                          tokens=dict(m.get("tokens", {})))
-                  for m in data.get("measures", [])],
-        cleanup=list(data.get("cleanup", [])),
+        label=str(data.get("label", "Encode") or "Encode"),
+        cmd=_string_list(data.get("cmd", [])),
+        duration=_parse_duration(data.get("duration", 0.0)),
+        measures=measures,
+        cleanup=_string_list(data.get("cleanup", [])),
         is_video=bool(data.get("is_video", True)),
-        pipeline=[list(cmd) for cmd in data.get("pipeline", [])],
+        pipeline=_pipeline_list(data.get("pipeline", [])),
+        stop_on_failure=stop_on_failure,
+        final_output=str(data.get("final_output", "") or ""),
+        temp_output=str(data.get("temp_output", "") or ""),
     )

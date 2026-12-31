@@ -177,7 +177,8 @@ class TestVideoArgs(unittest.TestCase):
                        hw="nvenc", quality=24,
                        available_encoders={"h264_nvenc"})
         args = build_video_args(o, ProbeInfo(has_video=True))
-        self.assertEqual(args, ["-c:v", "h264_nvenc", "-cq", "24"])
+        self.assertEqual(args, ["-c:v", "h264_nvenc", "-preset", "p5",
+                                "-rc", "vbr", "-cq", "24", "-b:v", "0"])
 
     def test_hw_ignores_software_profile_overrides(self):
         o = self._opts(preset={"family": "x264", "xpreset": "medium"},
@@ -257,8 +258,8 @@ class TestLoudnorm(unittest.TestCase):
                '"input_lra" : "9.00", "input_thresh" : "-30.00", '
                '"target_offset" : "2.00" }')
         v = compute_loudnorm(raw)
-        self.assertEqual(v["I"], "-16.00")
-        self.assertEqual(v["TP"], "-1.00")
+        self.assertEqual(v["I"], "-18.00")
+        self.assertEqual(v["TP"], "-3.00")
         self.assertEqual(v["OFF"], "2.00")
 
     def test_invalid(self):
@@ -302,7 +303,7 @@ class TestStreamArgs(unittest.TestCase):
         o = EncodeOptions(batch=True)
         video_maps, sub_maps, sub_args = build_stream_args(
             o, ProbeInfo(has_video=True), False)
-        self.assertIn("0:v:0", video_maps)
+        self.assertIn("0:V:0", video_maps)
         self.assertIn("0:s?", sub_maps)
         self.assertEqual(sub_args, ["-c:s", "copy"])
 
@@ -342,7 +343,7 @@ class TestDovi(unittest.TestCase):
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as fh:
             dovi_path = fh.name
         try:
-            for profile, mode in ((5, "3"), (7, "2")):
+            for profile, mode in ((5, "5"), (7, "2")):
                 o = EncodeOptions(inputfile="/tmp/in.mkv",
                                   hdr_mode="Dolby Vision (source RPU)",
                                   dovi_tool=dovi_path)
@@ -563,7 +564,9 @@ class TestBuildJobs(unittest.TestCase):
             self.assertEqual(jobs[-1].cmd[0], "ffmpeg")
             self.assertIn("-c", jobs[-1].cmd)
             self.assertIn("copy", jobs[-1].cmd)
-            self.assertIn(output, jobs[-1].cmd)
+            self.assertEqual(jobs[-1].final_output, output)
+            self.assertEqual(jobs[-1].temp_output, jobs[-1].cmd[-1])
+            self.assertIn(".part", jobs[-1].temp_output)
         finally:
             os.unlink(inputfile)
 
@@ -735,7 +738,8 @@ class TestMuxCommands(unittest.TestCase):
             self.assertIn("--crf", jobs[0].pipeline[1])
             self.assertIn(os.path.join(td, "source.autoffmpeg"),
                           " ".join(jobs[0].pipeline[1]))
-            self.assertIn(os.path.join(td, "source.autoffmpeg"),
+            self.assertIn(os.path.join(td, "source.autoffmpeg",
+                                       "encoded_video.h264"),
                           jobs[-1].cleanup)
 
     def test_external_keep_generated_files_leaves_workdir(self):

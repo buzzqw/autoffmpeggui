@@ -27,15 +27,28 @@ AutoFFmpegGui is licensed under the **European Union Public Licence v1.2**
 - Software encoding with quality, bitrate and two-pass modes.
 - Hardware encoder detection for NVIDIA NVENC, Intel QSV, AMD AMF, VAAPI and
   Apple VideoToolbox when supported by the installed FFmpeg build.
+- Optional hardware decoding (`-hwaccel`) with CUDA, QSV, VAAPI, D3D11VA,
+  DXVA2, VideoToolbox and Vulkan modes.
+- Device profiles (universal MP4, AV1/Opus, WebM VP9/Opus, Smart TV HEVC,
+  mobile 1080p, MPEG-TS broadcast, archive, HDR10 cinema).
+- Output containers: MP4, MKV, MOV, AVI, WebM and MPEG-TS.
+- Denoise presets, deband filter and 3D LUT (`.cube`/`.3dl`) support.
+- SSIM/PSNR/VMAF quality measurement and adaptive CRF selection targeting a
+  VMAF score.
+- Resumable interrupted jobs persisted in the queue.
+- Complete runtime English/Italian interface switching (View → Language →
+  Sistema / English / Italiano), including the Italian `.ts/.qm` catalogue.
 - Individual audio-track checkboxes: include or remove each track separately.
 - Individual audio codec, bitrate, channel, sampling-rate and language settings
   for every selected track.
-- AAC, MP3, FLAC, Vorbis, AC-3 and stream-copy audio modes.
+- AAC, MP3, FLAC, Vorbis, AC-3 and stream-copy audio modes. Source codecs
+  such as E-AC-3 and Opus are preserved by stream copy when the container
+  permits it.
 - Individual subtitle-track selection with MP4-compatible subtitle conversion
   to `mov_text`.
 - Resize, crop, percentage scaling, aspect-ratio display and automatic
   `cropdetect`.
-- Deinterlacing with `yadif`.
+- Deinterlacing with `yadif`/`bwdif`, rotation-aware resize and even-dimension rounding.
 - HDR10, HLG, HDR10+, Dolby Vision source-RPU workflows and SDR tone mapping.
 - Dolby Vision RPU processing through `dovi_tool` (extract + x265 injection
   when a Dolby Vision-enabled x265 build is available).
@@ -62,9 +75,14 @@ AutoFFmpegGui is licensed under the **European Union Public Licence v1.2**
 - FFmpeg tab with static-binary download, source URLs and installation status.
 - Automatic `ffplay` fallback from the system or a separate static archive when
   the main FFmpeg archive does not contain it.
+- Shared preflight validation (incompatible container/codec pairs, bitmap
+  subtitle MP4/burn-in issues, missing tools, AviSynth plugin dependencies,
+  x266 availability and Dolby Vision x265 support) before encoding.
 - Light and dark themes.
-- Persistent settings stored in `config.ini`.
-- PayPal support button for the project.
+- Persistent settings stored in `config.ini`, persistent queue JSON and
+  rotating log file.
+- Control tooltips and `Ctrl+E` to start encoding.
+- PayPal and Ko-fi support links for the project.
 
 ## Requirements
 
@@ -127,35 +145,81 @@ py -m venv .venv
 .\.venv\Scripts\Activate.ps1
 ```
 
-Install PyQt6:
+Install the package in editable mode. This installs PyQt6 and registers the
+`autoffmpeg` and `ffmpegx` console scripts (both start the same application):
 
 ```bash
-python3 -m pip install PyQt6
+python3 -m pip install -e .
 ```
 
 Start the application:
 
 ```bash
+autoffmpeg
+# or: ffmpegx
+```
+
+Without installing the package you can install only the runtime dependency
+and run the launcher directly:
+
+```bash
+python3 -m pip install -r requirements.txt
 python3 ffmpegx.py
 ```
 
 On Windows, use:
 
 ```powershell
-py ffmpegx.py
+py -m pip install -e .
+autoffmpeg
+# or directly: py ffmpegx.py
+```
+
+Development and test tools (pytest, ruff, mypy, pyright, build) are available
+through the optional extra:
+
+```bash
+python3 -m pip install -e ".[dev]"
 ```
 
 ## First Run
 
 1. Start AutoFFmpegGui.
-2. If FFmpeg is missing, open the **FFmpeg** tab.
+2. If FFmpeg is missing, use the banner button **Apri FFmpeg / Scarica** (the
+   **FFmpeg** tab is shown automatically).
 3. Review the displayed download source and URL.
-4. Click **Download latest static FFmpeg**.
+4. Click **Download static FFmpeg** (**Scarica FFmpeg statico** in Italian).
 5. Follow the progress in the tab and in the **Log** tab.
-6. Return to **Audio / Video** and open a media file.
+6. Return to the **Video** tab and open a media file.
 
 The application analyzes the file with `ffprobe` and fills the available audio
 and subtitle tracks automatically.
+
+### Interface layout
+
+The window is organized into a compact workflow:
+
+- **Source File** at the top: input, output name, container, effective output
+  path, playback/preview shots, folder batch and the Quick wizard.
+- **Encoding** bar: progress, status, post-encode action and the main
+  Encode / Cancel / Queue buttons.
+- **Step sidebar** on the left: *Sorgente*, *Video*, *Tracce*,
+  *Output/Coda*, *Strumenti*, *Log*, *Avanzate*. It stays in sync with the
+  tabs and lets you jump directly between stages.
+- **Main tabs**: Video, Tracks, Info, Queue, Encoder options, Tools - Muxing,
+  Manual and Log. Blu-ray, Profiles, AviSynth+ and FFmpeg appear in advanced
+  mode or when needed.
+- **Generated command** panel at the bottom, collapsible with
+  **Nascondi/Mostra comando**.
+
+The **Video** tab is laid out in two compact columns so that the controls are
+visible without scrolling at normal window sizes: video encoding and filters
+on the left, resize/crop, HDR/Color and quality analysis on the right. The
+source summary is shown in one line next to the device profile.
+
+When a job fails, a compact red banner shows a one-line error summary with
+**Dettagli** (expand the last error lines), **Apri Log** and **Chiudi**
+buttons; the rest of the window remains usable.
 
 ## User Manual
 
@@ -163,20 +227,27 @@ and subtitle tracks automatically.
 
 The **Source File** panel is always visible at the top of the window.
 
-- **Input**: select the source media file with **Browse...** (or drag & drop).
-- **Play**: open the input in `ffplay` without filters.
-- **Preview**: preview the current resize, crop, deinterlace and HDR filter
+- **Input**: select the source media file with **Sfoglia...** (or drag & drop).
+- **Riproduci**: open the input in `ffplay` without filters.
+- **Anteprima**: preview the current resize, crop, deinterlace, filter and HDR
   chain with `ffplay`.
-- **Shots**: extract preview thumbnails with ffmpeg and open the folder.
-- **Add folder**: add every media file in a folder to the queue.
-- **Output name**: enter the final path without an extension, or choose the base
-  name with **Browse...**.
-- **Container**: select `MP4`, `MKV`, `MOV` or `AVI` independently from the
-  output name.
+- **Anteprime**: extract preview thumbnails with ffmpeg and open the folder.
+- **Aggiungi cartella**: add every media file in a folder to the queue. Each
+  file gets its own output name; probing and job creation run in background.
+- **Procedura guidata**: open the Quick wizard.
+- **Nome output**: enter the final path without an extension, or choose the
+  base name with **Sfoglia...**.
+- **Container**: select `MP4`, `MKV`, `MOV`, `AVI`, `WebM` or `MPEG-TS`
+  independently from the output name.
+- **Output effettivo**: a live label shows the exact final path that will be
+  written (or that separate files will be produced in no-mux mode).
 
 When no output name is selected, AutoFFmpegGui creates a default output beside
-the input file. The selected container supplies the final extension. MP4 is the
-default container for normal H.264/H.265 encoding.
+the input file and keeps it in sync when you load another file; editing the
+output name locks it so automatic changes stop. The selected container supplies
+the final extension. MP4 is the default container for normal H.264/H.265
+encoding. Before encoding, if the output already exists a confirmation dialog
+asks whether to overwrite it; output equal to the input is blocked.
 
 #### Output containers and MKV muxing
 
@@ -190,8 +261,18 @@ AutoFFmpegGui deliberately separates the operations:
 
 The final mux uses `mkvmerge` from MKVToolNix when it is installed. If
 `mkvmerge` is unavailable, FFmpeg performs the same final operation with stream
-copy. This is separate from **Export separate streams (no mux)**, which stops
-after the elementary files and does not create a final container.
+copy. This is separate from **Stream separati (no mux)**, which stops after the
+elementary files and does not create a final container.
+
+WebM and MPEG-TS are muxed directly by FFmpeg and validated by preflight:
+
+- **WebM**: VP9/AV1 video, Opus/Vorbis audio, WebVTT/no soft subtitles.
+- **MPEG-TS**: H.264/H.265/MPEG-2 video, common broadcast audio (AAC, MP3,
+  AC-3, E-AC-3, MP2); subtitle tracks are rejected unless burned in.
+
+All final outputs are written atomically: FFmpeg writes a `.part` sibling file
+and the worker renames it over the destination only after a successful exit
+code, so a failed or cancelled encode never truncates an existing output.
 
 ### Quick Encode wizard
 
@@ -220,43 +301,89 @@ workflow is used. Playlist-aware handling is preferred over manually joining
 `.m2ts` files, because a Blu-ray title can use seamless branching. Commercial
 encrypted media is not decrypted by the application.
 
-### Audio / Video
+### Video
 
-The **Audio / Video** tab contains the video encoding, resize/crop and HDR
-controls. The audio and subtitle track selection lives in the separate
-**Tracks** tab.
+The **Video** tab (shown in Italian as **Video**) contains the device profile,
+video encoding, filters, resize/crop, HDR/Color and quality-analysis controls
+in a compact two-column layout. The audio and subtitle track selection lives in
+the separate **Tracks** (**Tracce**) tab.
 
 #### Video encoding
 
+- **Device profile** (**Profilo dispositivo**): ready-made targets that set
+  codec, quality, container, audio codec/bitrate and optional resize/HDR/filter
+  values: universal H.264/AAC MP4, AV1/Opus streaming, WebM VP9/Opus, Smart TV
+  H.265, mobile 1080p, MPEG-TS broadcast, FFV1/FLAC archive, H.265 10-bit
+  archive and HDR10 cinema. Choose **Personalizzato** to change settings
+  manually without applying a profile.
+- **Process with** / **Video encoder**: FFmpeg (internal), AviSynth+ or an
+  external x264/x265 CLI binary. External encoders receive Y4M frames from
+  FFmpeg: x264 is fed 8-bit `yuv420p`, x265 can receive 10-bit Y4M
+  (`-strict -1` is added automatically). External 2-pass is supported with a
+  shared passlog; pass 1 writes to the null device and never prompts as an
+  output file.
 - **Preset**: choose a built-in or custom video profile.
 - **Mode**:
   - **Quality (CRF)** for quality-based encoding.
   - **1-pass bitrate** for a single bitrate-controlled pass.
-- **2-pass bitrate** for bitrate allocation over two passes.
+  - **2-pass bitrate** for bitrate allocation over two passes. Only encoders
+    that actually support two passes use it (libaom-av1 does; SVT-AV1/rav1e
+    fall back to one pass with a log message).
   - **Copy video** to avoid re-encoding the video stream.
   - **Remux (copy all)** to copy every stream into a new container.
   - **Audio only** to extract the selected audio tracks.
-- **Export separate streams (no mux)**: instead of muxing everything into one
-  file, write each stream to its own elementary file next to the input
-  (for example `name_video.hevc`, `name_audio0.aac`, `name_sub0.srt`). You can
-  then mux them yourself with `mkvmerge`, `mp4box` or `ffmpeg`. This option is
-  available for the quality and bitrate modes.
 - **HW accel**: select a detected hardware encoder when available.
+- **HW decode**: optional hardware decoding. Choices: Auto, CUDA, Intel QSV,
+  VAAPI, D3D11VA, DXVA2, VideoToolbox, Vulkan. **Auto** is resolved only to a
+  backend actually detected on the machine (for example VAAPI when
+  `h264_vaapi`/`hevc_vaapi` work) or falls back to software; it never forces
+  FFmpeg's `-hwaccel auto` CUDA probe on machines without CUDA.
 - **Quality**: adjust CRF or qscale depending on the codec family.
 - **Bitrate**: target video bitrate in kbit/s.
 - **Target MB**: calculate a video bitrate from a target file size and the
-  selected audio bitrates.
+  selected audio bitrates; **Calcola** switches to bitrate mode in background.
 - **FPS**: preserve the source rate or force a supported frame rate.
 - **Frames**: limit the number of encoded frames.
-- **Deinterlace**: enable the `yadif` filter for interlaced sources.
+- **Trim**: input-side start/end trim in `HH:MM:SS` or seconds.
+- **Deinterlace**: `bwdif` deinterlacing (with rotation-aware resize and even
+  dimension rounding).
+- **Capitoli / Metadati**: keep or explicitly strip chapters and global
+  metadata from the source.
+- **Stream separati**: write each selected stream to its own elementary file.
+- **Mantieni file generati**: keep the input-relative `.autoffmpeg` work
+  directory (otherwise only owned generated files are cleaned safely).
 
-The application avoids using hardware encoders for HDR modes that require a
-software 10-bit HEVC workflow. It also converts unsupported hardware two-pass
-requests to a supported one-pass mode.
+The application avoids incompatible hardware/HDR combinations with clear
+messages; hardware encoding with HDR is enabled for 10-bit capable NVENC/QSV/
+VAAPI paths. Hardware two-pass requests use single-pass multipass/QVBR settings
+(for NVENC `2pass-full`).
 
 For software two-pass encoding, pass 1 and pass 2 are executed sequentially by
-the worker. The encoder passlog is retained between the two jobs and cleaned
-only after pass 2 finishes.
+the worker. Pass 1 encodes only video to the null device; the encoder passlog
+is retained between the two jobs and cleaned only after pass 2 finishes.
+
+#### Video filters
+
+- **Denoise**: `hqdn3d` presets off/light/medium/strong.
+- **Deband**: reduces banding in gradients.
+- **LUT**: optional 3D LUT file (`.cube`/`.3dl`) applied with `lut3d`.
+  Missing/invalid LUT paths are reported by live validation and preflight.
+- Filters are skipped with a warning in Copy video/Remux modes and when
+  AviSynth owns the filter chain in script mode.
+
+#### Quality analysis and adaptive CRF
+
+- **Metrica**: choose SSIM, PSNR or VMAF.
+- **Misura dopo la codifica**: automatically measures the output against the
+  source after a successful encode.
+- **Misura qualità**: run the selected metric on the current output on demand.
+- **CRF adattiva (target VMAF)**: set a target VMAF score (50-100) and click
+  **Calcola CRF**. A short sample is encoded with candidate CRFs and compared
+  against the source with VMAF in a binary search; the chosen CRF is written
+  back into the quality slider and CRF mode.
+- Results are shown in the Quality / analysis panel and in the log; errors
+  (for example missing `libvmaf`) are reported without blocking the rest of
+  the UI.
 
 #### Encoder options
 
@@ -310,7 +437,10 @@ For each row:
    stereo`), or keep `original`.
 6. Select or type the sampling rate, or keep `auto`.
 
-Available audio modes are AAC, MP3, FLAC, OGG/Vorbis, AC-3 and Copy.
+Available audio modes are AAC, MP3, FLAC, OGG/Vorbis, AC-3 and Copy. Copy
+passes the original stream through unchanged, so source codecs such as
+E-AC-3, Opus or DTS are preserved whenever the output container supports
+them.
 
 The **Encoder** selector can use FFmpeg or an external tool. LAME is used for
 MP3, FAAC for AAC and `oggenc` for Ogg/Vorbis. External tools receive WAV over
@@ -428,7 +558,20 @@ The **Queue** tab allows you to:
 - Save and load the queue (`autoffmpeg_queue.json`).
 - Start all queued jobs with **Start Queue**.
 
-Queued jobs retain the FFmpeg command built when they were added.
+Queued jobs retain the FFmpeg command built when they were added. Each queue
+row tracks its state (pending, running, done, failed, cancelled, interrupted)
+with duration/output details; buttons are arranged on two compact rows, failed
+jobs can be retried and completed jobs removed. Loading a non-empty saved queue
+asks whether to append or replace. The queue is saved atomically after state
+changes.
+
+#### Resuming interrupted jobs
+
+If an encode is cancelled or the application is closed while work is running,
+unfinished queued jobs are marked **interrupted** and saved in the queue. On
+the next start, a **Riprendi N job interrotti** button appears above the tabs;
+clicking it resets those jobs to pending and starts the queue again without
+re-running jobs already completed. Confirmation is requested before resuming.
 
 #### Batch processing
 
@@ -452,8 +595,12 @@ The **Encoding** panel shows:
 - Estimated time remaining.
 - Current status.
 
-Use **Cancel** to request process termination. The **Log** tab contains the
-complete generated command and FFmpeg output for troubleshooting.
+Use **Cancel** to request process termination (the worker terminates the
+process group and escalates to kill if needed). When a job fails, a compact
+collapsible error banner appears with a one-line summary, **Dettagli** to
+expand the last error lines, **Apri Log** and **Chiudi**; the rest of the
+window stays usable. The **Log** tab contains the complete generated command
+and FFmpeg output for troubleshooting.
 
 #### Command preview
 
@@ -507,12 +654,16 @@ The **Log** tab shows:
 
 For MKV jobs the log also shows the raw stream commands followed by the final
 `mkvmerge` or FFmpeg mux command. A failed pass or mux job marks the complete
-job as failed and prevents the normal post-encode action.
+job as failed, stops dependent jobs (pass 2, mux, external stages) and prevents
+the normal post-encode action.
 
-Use **Clear log** to remove the current log contents.
+The Log tab supports a text filter, colored severity levels, export to a file
+and a 20,000-line display limit so the interface stays responsive. Use
+**Pulisci log** to remove the current log contents.
 
-All log messages are also appended to `autoffmpeg.log` in the project
-directory. The file is rotated automatically when it grows above 2 MB.
+All log messages are also appended to the rotating `autoffmpeg.log` in the
+user data directory (see below). The file is rotated automatically when it
+grows above 2 MB.
 
 ### Real media regression suite
 
@@ -542,6 +693,23 @@ matrix can also be run through unittest with
 `AUTOFFMPEG_FULL_MATRIX=1 python3 -m unittest tests.test_multitrack_matrix -v`.
 Unavailable encoders are listed explicitly in the report.
 
+### Headless unit tests and CI
+
+The default unit suite runs without a display server. On Linux, set Qt to the
+offscreen platform plug-in:
+
+```bash
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+```
+
+`tests/test_packaging.py` validates `pyproject.toml`, the GitHub Actions
+workflow, `requirements.txt`, `.gitignore` and the documentation files without
+requiring PyQt6. Tests that need FFmpeg, AviSynth+ or external audio tools skip
+themselves when those dependencies are missing. The workflow in
+`.github/workflows/ci.yml` runs the suite on Python 3.10 and 3.12 with FFmpeg
+and Qt offscreen libraries installed, then runs `ruff check` plus non-blocking
+mypy and pyright checks.
+
 ### Themes and settings
 
 The status bar contains the light/dark theme button. Settings are stored in
@@ -554,16 +722,55 @@ The status bar contains the light/dark theme button. Settings are stored in
 - Quality and bitrate values.
 - HDR values.
 - Resize and audio-processing preferences.
-- Output container preference.
+- Output container preference and device profile selection.
+- Hardware decode/encode, denoise, deband and LUT settings.
+- Quality metric, automatic post-encode measurement and adaptive CRF target.
+- Language preference (`system`, `en`, `it`).
 - AviSynth enabled state, script template and plugin paths.
+- Window geometry, current tab and advanced mode.
 
 The selected processing engine is restored on startup. If a previous AviSynth
 job should not affect a normal encode, select **FFmpeg** in Video processing
 and confirm that the generated command does not contain an `.avs` input.
 
+### Keyboard and accessibility
+
+Most controls expose descriptive tooltips and accessible names. A menu bar
+provides shortcuts including `Ctrl+O` (open), `Ctrl+E` (encode), `Ctrl+R`
+(regenerate command), `Ctrl+W` (Quick wizard), `Ctrl+Q` (quit), `F1` (manual)
+and `Esc` (cancel a running encode).
+
+The interface supports light, dark and system-following themes, visible
+keyboard focus, high-contrast check indicators and a compact two-column Video
+tab that fits standard window sizes without scrolling; all main tabs were
+checked to require no scroll at 1100×820, and the step sidebar has no hidden
+selection or scrollbar.
+
+**Language**: choose **Visualizza → Lingua → Sistema / English / Italiano**.
+The selection is saved and applied immediately: menu, tabs, sidebar, labels,
+buttons, tooltips, placeholders and key dynamic messages are retranslated at
+runtime. The Italian catalogue is stored in `assets/i18n/autoffmpeg_it.ts` and
+compiled to `assets/i18n/autoffmpeg_it.qm`. Technical option names
+(`Quality (CRF)`, codec/preset names, container values) remain as internal
+values by design.
+
+### Data and configuration files
+
+Mutable paths are resolved by `autoffmpeg/config.py` in a per-user data
+directory (`~/.config/autoffmpeg` on Linux, `%APPDATA%/AutoFFmpegGui` on
+Windows, Application Support on macOS), overridable with
+`AUTOFFMPEG_DATA_DIR`: `config.ini` stores settings, `autoffmpeg.log` is the
+rotating log, `autoffmpeg_queue.json` stores the queue, `applications/` holds
+downloaded binaries and `profile.txt` holds video profiles. Legacy files in
+the application directory are migrated non-destructively. `config.example.ini`
+shows an example settings file. See `docs/ARCHITECTURE.md` for module
+boundaries and security rules (argv-only commands, atomic output install,
+safe cleanup).
+
 ## Custom Profiles
 
-Custom profiles are loaded from `profile.txt` in the project directory.
+Custom profiles are loaded from `profile.txt` in the user data directory
+(legacy copies next to the application are migrated automatically).
 
 The basic format is:
 
@@ -618,10 +825,19 @@ An encoder that is compiled in but has no working device (for example a build
 with NVENC support running on a machine without an NVIDIA GPU) is not offered
 in the menu.
 
+The **HW decode** selector is independent from hardware encoding. Supported
+modes are Auto, CUDA, Intel QSV, VAAPI, D3D11VA, DXVA2, VideoToolbox and
+Vulkan. **Auto** is resolved at encode time from the hardware actually detected
+(NVENC → CUDA, QSV → QSV, VAAPI when a render node exists, VideoToolbox), and
+silently falls back to software decoding when no compatible backend is
+present. This avoids FFmpeg's `-hwaccel auto` CUDA probing errors on machines
+without CUDA. Hardware decoding is ignored in Remux and Audio only modes.
+
 Hardware encoding can be much faster, but it may provide different quality or
 compression efficiency than software x264/x265/AV1 encoding. Use software
 encoding when maximum compression efficiency or advanced HDR control matters
-more than speed.
+more than speed. Hardware two-pass requests become one-pass multipass/QVBR
+encodes where the backend supports it (NVENC `2pass-full`).
 
 Hardware support also depends on:
 
@@ -629,6 +845,13 @@ Hardware support also depends on:
 - Operating-system permissions.
 - FFmpeg build configuration.
 - Input/output pixel format and codec.
+
+When an external x264/x265 CLI is selected, FFmpeg decodes (optionally with
+hardware decode) and pipes Y4M frames to the external process. x264 receives
+8-bit `yuv420p` for compatibility with standard x264 builds; x265 receives
+10-bit Y4M with `-strict -1` when appropriate. Preflight warns if external
+x264 is used with an HDR source because HDR metadata cannot be preserved in
+8-bit SDR output.
 
 ## Troubleshooting
 
@@ -694,24 +917,43 @@ subtitle codecs for older devices.
 
 ### Encoding fails
 
+The red error banner shows a one-line summary; click **Dettagli** to read the
+last lines, **Apri Log** for the full output, and **Chiudi** to dismiss it.
 Inspect the generated command and FFmpeg output in **Log**. Common causes are:
 
 - An unavailable encoder in the selected FFmpeg build.
-- An incompatible codec/container combination.
-- An invalid HDR metadata file.
+- An incompatible codec/container combination (WebM/MPEG-TS have strict codec
+  rules checked by preflight).
+- An invalid HDR metadata file or LUT path.
 - Insufficient disk space.
 - A source file with damaged streams.
-- Unsupported hardware acceleration settings.
+- Unsupported hardware acceleration settings. Select **HW decode → None** if
+  the GPU driver cannot decode the source; **Auto** already falls back to
+  software when no supported backend is detected.
+- External x264/x265 CLI problems: check that the binary is installed and that
+  the selected preset is compatible. External x264 with an HDR source produces
+  SDR 8-bit video; use external/FFmpeg x265 or SDR tone mapping to keep valid
+  output. Pass 1 of external two-pass writes to the null device and is skipped
+  from overwrite prompts automatically.
+
+If the output file already exists, a confirmation asks whether to overwrite
+it; the output path can never be the same as the input file. Final files are
+written to a `.part` sibling and moved into place only after success.
 
 ## Project Layout
 
 ```text
-ffmpegx.py          Launcher
-autoffmpeg/         Application package (core, validation, wizard, bluray, ui)
+ffmpegx.py          Direct launcher script
+pyproject.toml      Package metadata, entry points, ruff/mypy/pyright config
+requirements.txt    Runtime dependency (PyQt6)
+autoffmpeg/         Application package (config, core, validation, wizard,
+                    bluray, workers, ui, app)
 profile.txt         Custom video profiles
-config.ini          Persistent user settings
+config.example.ini  Example persistent settings
+docs/               Architecture notes and planned work
+.github/workflows/  Headless CI workflow (tests, lint, type checks)
 applications/       Optional local FFmpeg binaries
-tests/              Unit and real-media regression tests
+tests/              Unit, UI smoke, media and packaging tests
 test_reports/       JSON/Markdown media matrix reports
 _paypal_logo.png    PayPal support button artwork
 ```
